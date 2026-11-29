@@ -154,9 +154,12 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <None Include="pref.hlsl" />
+    <None Include="irr.hlsl" />
     <ClCompile Include="main.cpp" />
     <None Include="pbr.hlsl" />
     <None Include="phong.hlsl" />
+    <None Include="brdf.hlsl" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="data.h" />

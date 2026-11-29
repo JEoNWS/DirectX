@@ -1,8 +1,8 @@
 struct VSInput  { float3 pos : POSITION; float2 uv : TEXCOORD0; float3 normal : NORMAL; float3 tangent : TANGENT; };
 struct VSOutput { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float3 normal : TEXCOORD1; float3 worldPos : TEXCOORD2; float3 tangent : TEXCOORD3; };
 
-Texture2D    gTex  : register(t0);   // 새 변수: SRV가 연결될 슬롯 t0
-SamplerState gSamp : register(s0);   // 새 변수: 샘플러가 연결될 슬롯 s0
+Texture2D    gTex  : register(t0);   // SRV가 연결될 슬롯 t0
+SamplerState gSamp : register(s0);   // 샘플러가 연결될 슬롯 s0
 Texture2D gNormalTex : register(t1);   // C++ 슬롯 1과 대응. 샘플러는 gSamp(s0)를 그대로 사용
 
 cbuffer CBTransform : register(b0) // C++의 슬롯 0과 대응
@@ -19,7 +19,7 @@ cbuffer CBMaterial : register(b1)
     float roughness;
     float2 pad2;
 };
-TextureCube gEnv : register(t2);   // 새 변수: 큐브맵. Texture2D가 아니라 TextureCube
+TextureCube gEnv : register(t2);   // 큐브맵. Texture2D가 아니라 TextureCube
 
 VSOutput VSMain(VSInput input)
 {
@@ -34,7 +34,7 @@ VSOutput VSMain(VSInput input)
 
 float4 PSMain(VSOutput input) : SV_Target
 {
-    float3 raw = gNormalTex.Sample(gSamp, input.uv).rgb;   // 새 변수: 0~1로 읽힌 텍스처 색
+    float3 raw = gNormalTex.Sample(gSamp, input.uv).rgb;   // 0~1로 읽힌 텍스처 색
     float3 N0 = normalize(input.normal);
     float3 T = normalize(input.tangent);
     T = normalize(T - dot(T, N0) * N0);
@@ -47,7 +47,7 @@ float4 PSMain(VSOutput input) : SV_Target
     float diffuse = max(dot(N, L), 0.0f);
         
     float3 V = normalize(cameraPos - input.worldPos);   // 표면 점에서 카메라 쪽
-    float3 R = reflect(-L, N);                          // 3-1의 R
+    float3 R = reflect(-L, N);                          // 빛이 표면에 맞고 튕겨 나가는 방향 (들어오는 빛 -L을 N 기준으로 반사)
     float shininess = 4.0f;
     float spec = 0.0f;
     if (diffuse > 0.0f)                                 // 빛이 닿는 면만

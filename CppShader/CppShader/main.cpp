@@ -25,7 +25,20 @@ struct Graphics
     ComPtr<ID3D11DepthStencilState> depthStencilState;
 };
 
-struct ShaderSet                          // 새 구조체: 한 파일에서 나온 VS+PS 한 쌍
+struct Environment                                   // 장면에 하나
+{
+    ComPtr<ID3D11Texture2D>          cubeTex;        // 원본 환경 큐브맵
+    ComPtr<ID3D11ShaderResourceView> cubeSRV;
+    ComPtr<ID3D11Texture2D>          irrTex;         // 구운 irradiance 큐브맵
+    ComPtr<ID3D11ShaderResourceView> irrSRV;
+    ComPtr<ID3D11SamplerState>       linearSampler;  // IBL 조회용 (LINEAR + CLAMP)
+    ComPtr<ID3D11Texture2D>          prefTex;        // roughness별 밉을 가진 반사용 큐브맵
+    ComPtr<ID3D11ShaderResourceView> prefSRV;
+    ComPtr<ID3D11Texture2D>          brdfTex;
+    ComPtr<ID3D11ShaderResourceView> brdfSRV;
+};
+
+struct ShaderSet                          // 한 파일에서 나온 VS+PS 한 쌍
 {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader>  ps;
@@ -36,6 +49,7 @@ struct MeshResources
 {
     Mesh mesh;
     ShaderSet phong, pbr;
+    Environment env;
     ComPtr<ID3D11InputLayout>  inputLayout;
     ComPtr<ID3D11RasterizerState> rasterizerState;
     ComPtr<ID3D11Texture2D> texture;
@@ -43,15 +57,13 @@ struct MeshResources
     ComPtr<ID3D11SamplerState> samplerState;
     ComPtr<ID3D11Texture2D> normalTexture;
     ComPtr<ID3D11ShaderResourceView> normalTextureSRV;
-    ComPtr<ID3D11Texture2D> cubeTex;                             // 새 변수: 큐브맵 텍스처
-    ComPtr<ID3D11ShaderResourceView> cubeSRV;                    // 새 변수: 셰이더가 읽을 뷰
 };
 
 struct CBTransform
 {
     XMFLOAT4X4 wvp;
-    XMFLOAT4X4 world;   // 새 필드: 월드 행렬 (N을 월드 공간으로 바꾸는 데 쓰려고)
-    XMFLOAT3   cameraPos;   // 새 필드: 월드 공간 카메라 위치 (V 계산용)
+    XMFLOAT4X4 world;   // 월드 행렬 (N을 월드 공간으로 바꾸는 데 쓰려고)
+    XMFLOAT3   cameraPos;   // 월드 공간 카메라 위치 (V 계산용)
     float      pad;         // 상수 버퍼 크기를 16의 배수로 맞추는 패딩
 };
 
@@ -59,8 +71,8 @@ struct CBMaterial
 {
     float metallic; 
     float roughness; 
-    float useAlbedoTex;   // 새 필드: 1이면 texture.png 사용, 0이면 회색 상수
-    float useNormalMap;   // 새 필드: 1이면 노멀맵 사용, 0이면 메시 법선 그대로
+    float useAlbedoTex;   // 1이면 texture.png 사용, 0이면 회색 상수
+    float useNormalMap;   // 1이면 노멀맵 사용, 0이면 메시 법선 그대로
 };  // 상수 버퍼는 16바이트 단위
 
 struct Camera
@@ -187,11 +199,11 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
         return hr;
     }
 
-    ComPtr<ID3D11Debug> d3dDebug;  // 새 변수: 디버그 인터페이스 포인터
+    ComPtr<ID3D11Debug> d3dDebug;  // 디버그 인터페이스 포인터
     HRESULT hrDbg = gfx.device.As(&d3dDebug);          // device에서 디버그 인터페이스를 요청
     OutputDebugStringA(SUCCEEDED(hrDbg) ? "D3D11 debug layer: ON\n": "D3D11 debug layer: OFF\n");
 
-    ComPtr<ID3D11InfoQueue> infoQueue;   // 새 변수: 디버그 메시지 대기열 인터페이스
+    ComPtr<ID3D11InfoQueue> infoQueue;   // 디버그 메시지 대기열 인터페이스
     if (SUCCEEDED(gfx.device.As(&infoQueue)))            // d3dDebug처럼 device에서 받아오는 거라 새 객체 생성이 아님
     {
         infoQueue->SetBreakOnSeverity(D3D11_MESSAGE_SEVERITY_ERROR, TRUE);    // ERROR가 나면 디버거 정지
@@ -241,7 +253,7 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
     if (FAILED(hr))
         return hr;
 
-    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};                 // 새 변수: RTV를 어떤 포맷/차원으로 만들지 지정
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};                 // RTV를 어떤 포맷/차원으로 만들지 지정
     rtvDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     
@@ -312,6 +324,296 @@ HRESULT CreateShaderSet(ID3D11Device* device, const wchar_t* path,
     return S_OK;
 }
 
+HRESULT InitEnvironment(Graphics& gfx, Environment& env)
+{
+    int w = 1280;
+    int h = 720;
+    const char* faceFiles[6] = { "cube_px.png", "cube_nx.png", "cube_py.png",
+                             "cube_ny.png", "cube_pz.png", "cube_nz.png" };   // D3D11 면 순서: +X, -X, +Y, -Y, +Z, -Z
+
+    stbi_uc* facePixels[6] = {};                  // 면별 픽셀 포인터
+    int comp = 0;
+    for (int i = 0; i < 6; ++i)
+    {
+        facePixels[i] = stbi_load(faceFiles[i], &w, &h, &comp, 4);
+        if (!facePixels[i])
+        {
+            if (facePixels[i] == nullptr) { OutputDebugStringA(stbi_failure_reason()); return E_FAIL; }
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC cubeDesc{};
+    cubeDesc.Width = w;
+    cubeDesc.Height = h;
+    cubeDesc.MipLevels = 1;
+    cubeDesc.ArraySize = 6;
+    cubeDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;           // 색 이미지라 texture.png와 같은 이유로 _SRGB
+    cubeDesc.SampleDesc.Count = 1;
+    cubeDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    cubeDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    cubeDesc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+
+    D3D11_SUBRESOURCE_DATA cubeInit[6] = {};                     // 면마다 하나씩
+    for (int i = 0; i < 6; ++i)
+    {
+        cubeInit[i].pSysMem = facePixels[i];
+        cubeInit[i].SysMemPitch = w * 4;                          // 한 줄의 바이트 수 (RGBA 4바이트 × 가로 픽셀)
+    }
+
+    HRESULT hr = gfx.device->CreateTexture2D(&cubeDesc, cubeInit, env.cubeTex.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    for (int i = 0; i < 6; ++i) stbi_image_free(facePixels[i]);  // CreateTexture2D 뒤라 안전
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC cubeSrvDesc{};
+    cubeSrvDesc.Format = cubeDesc.Format;
+    cubeSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;                            // 6장 배열을 큐브맵으로 읽게 함
+    cubeSrvDesc.TextureCube.MostDetailedMip = 0;
+    cubeSrvDesc.TextureCube.MipLevels = 1;
+
+    hr = gfx.device->CreateShaderResourceView(env.cubeTex.Get(), &cubeSrvDesc, env.cubeSRV.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    // ── irradiance: 생성 ──
+    int irrW = 32;
+    int irrH = 32;
+    D3D11_TEXTURE2D_DESC irrDesc{};
+    irrDesc.Width = irrW;
+    irrDesc.Height = irrH;
+    irrDesc.MipLevels = 1;
+    irrDesc.ArraySize = 6;
+    irrDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;           // 색 이미지라 texture.png와 같은 이유로 _SRGB
+    irrDesc.SampleDesc.Count = 1;
+    irrDesc.Usage = D3D11_USAGE_DEFAULT;
+    irrDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    irrDesc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    
+    hr = gfx.device->CreateTexture2D(&irrDesc, nullptr, env.irrTex.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    
+    D3D11_RENDER_TARGET_VIEW_DESC irrRtvDesc{};
+    irrRtvDesc.Format = irrDesc.Format;
+    irrRtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+    irrRtvDesc.Texture2DArray.MipSlice = 0;
+    irrRtvDesc.Texture2DArray.ArraySize = 1;          // 면 1장씩
+
+    ComPtr<ID3D11RenderTargetView> irrRTV[6];
+    for (int i = 0; i < 6; ++i)
+    {
+        irrRtvDesc.Texture2DArray.FirstArraySlice = i;  // i번 면
+        hr = gfx.device->CreateRenderTargetView(env.irrTex.Get(), &irrRtvDesc, irrRTV[i].GetAddressOf());
+        if (FAILED(hr)) return hr;
+    }
+    
+    D3D11_SHADER_RESOURCE_VIEW_DESC irrSrvDesc{};
+    irrSrvDesc.Format = irrDesc.Format;
+    irrSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    irrSrvDesc.TextureCube.MostDetailedMip = 0;
+    irrSrvDesc.TextureCube.MipLevels = 1;
+    
+    hr = gfx.device->CreateShaderResourceView(env.irrTex.Get(), &irrSrvDesc, env.irrSRV.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter   = D3D11_FILTER_MIN_MAG_MIP_LINEAR;   // 큐브맵은 부드럽게 보간
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sampDesc.MaxLOD   = D3D11_FLOAT32_MAX;
+    
+    hr = gfx.device->CreateSamplerState(&sampDesc, env.linearSampler.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    ShaderSet irr;
+    hr = CreateShaderSet(gfx.device.Get(), L"irr.hlsl", irr);
+    if (FAILED(hr)) return hr;
+    
+    // HLSL cbuffer CBFace(b0)와 바이트 배치가 같아야 함
+    struct CBFace
+    {
+        XMFLOAT3 forward; float pad0;
+        XMFLOAT3 right;   float pad1;
+        XMFLOAT3 up;      float pad2;
+    };
+    static_assert(sizeof(CBFace) == 48, "CBFace는 16의 배수(48)여야 함");
+
+    // 큐브맵 면 순서 +X, -X, +Y, -Y, +Z, -Z (RTV 6개의 인덱스와 같은 순서)
+    static const CBFace faces[6] =
+    {
+        { { 1.0f, 0.0f, 0.0f}, 0, { 0.0f, 0.0f,-1.0f}, 0, { 0.0f, 1.0f, 0.0f}, 0 },  // +X
+        { {-1.0f, 0.0f, 0.0f}, 0, { 0.0f, 0.0f, 1.0f}, 0, { 0.0f, 1.0f, 0.0f}, 0 },  // -X
+        { { 0.0f, 1.0f, 0.0f}, 0, { 1.0f, 0.0f, 0.0f}, 0, { 0.0f, 0.0f,-1.0f}, 0 },  // +Y
+        { { 0.0f,-1.0f, 0.0f}, 0, { 1.0f, 0.0f, 0.0f}, 0, { 0.0f, 0.0f, 1.0f}, 0 },  // -Y
+        { { 0.0f, 0.0f, 1.0f}, 0, { 1.0f, 0.0f, 0.0f}, 0, { 0.0f, 1.0f, 0.0f}, 0 },  // +Z
+        { { 0.0f, 0.0f,-1.0f}, 0, {-1.0f, 0.0f, 0.0f}, 0, { 0.0f, 1.0f, 0.0f}, 0 },  // -Z
+    };
+    
+    ComPtr<ID3D11Buffer> cbFace;
+    D3D11_BUFFER_DESC cbFaceDesc{};
+    cbFaceDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbFaceDesc.ByteWidth = sizeof(CBFace);
+    cbFaceDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    
+    hr = gfx.device->CreateBuffer(&cbFaceDesc, nullptr, cbFace.GetAddressOf());
+    if (FAILED(hr)) 
+        return hr;
+
+    D3D11_VIEWPORT currentViewport{};
+    UINT numViewports = 1;
+    gfx.context->RSGetViewports(&numViewports, &currentViewport);
+    D3D11_VIEWPORT tempViewport{};
+    tempViewport.Width = (float)irrW;
+    tempViewport.Height = (float)irrH;
+    tempViewport.MaxDepth = 1.0f;
+    gfx.context->RSSetViewports(1, &tempViewport);
+    
+    gfx.context->IASetInputLayout(nullptr);
+    gfx.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    gfx.context->VSSetShader(irr.vs.Get(), nullptr, 0);
+    gfx.context->PSSetShader(irr.ps.Get(), nullptr, 0);
+    gfx.context->PSSetConstantBuffers(0, 1, cbFace.GetAddressOf());          // b0
+    gfx.context->PSSetShaderResources(0, 1, env.cubeSRV.GetAddressOf());    // t0 = 원본 환경
+    gfx.context->PSSetSamplers(0, 1, env.linearSampler.GetAddressOf());      // s0
+    
+    for (int i = 0; i < 6; ++i)
+    {
+        gfx.context->UpdateSubresource(cbFace.Get(), 0, nullptr, &faces[i], 0, 0);
+        gfx.context->OMSetRenderTargets(1, irrRTV[i].GetAddressOf(), nullptr);
+        gfx.context->Draw(3, 0);
+    }
+    
+    // ── prefiltered: 생성 ──
+    const int prefSize = 128;
+    const int prefMips = 5;
+
+    D3D11_TEXTURE2D_DESC prefDesc{};
+    prefDesc.Width = prefSize;
+    prefDesc.Height = prefSize;
+    prefDesc.MipLevels = prefMips;                    // irradiance와 다른 점: 밉 5개
+    prefDesc.ArraySize = 6;
+    prefDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    prefDesc.SampleDesc.Count = 1;
+    prefDesc.Usage = D3D11_USAGE_DEFAULT;
+    prefDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    prefDesc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+
+    hr = gfx.device->CreateTexture2D(&prefDesc, nullptr, env.prefTex.GetAddressOf());
+    if (FAILED(hr)) return hr;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC prefSrvDesc{};
+    prefSrvDesc.Format = prefDesc.Format;
+    prefSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    prefSrvDesc.TextureCube.MostDetailedMip = 0;
+    prefSrvDesc.TextureCube.MipLevels = prefMips;     // 밉 5개 전부 읽을 수 있게
+
+    hr = gfx.device->CreateShaderResourceView(env.prefTex.Get(), &prefSrvDesc, env.prefSRV.GetAddressOf());
+    if (FAILED(hr)) return hr;
+
+    D3D11_RENDER_TARGET_VIEW_DESC prefRtvDesc{};
+    prefRtvDesc.Format = prefDesc.Format;
+    prefRtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+    prefRtvDesc.Texture2DArray.ArraySize = 1;          // 면 1장씩
+    
+    ComPtr<ID3D11RenderTargetView> prefRTV[prefMips][6];   // [밉][면], 굽기에만 쓰니 지역 변수
+    for (int i = 0; i < prefMips; ++i)
+    {
+        prefRtvDesc.Texture2DArray.MipSlice = i;
+        for (int j = 0; j < 6; j++)
+        {
+            prefRtvDesc.Texture2DArray.FirstArraySlice = j;
+            hr = gfx.device->CreateRenderTargetView(env.prefTex.Get(), &prefRtvDesc, prefRTV[i][j].GetAddressOf());
+            if (FAILED(hr)) return hr;
+        }
+    }
+    
+    struct CBRough { float roughness; float pad[3]; };
+    static_assert(sizeof(CBRough) == 16, "CBRough는 16바이트");
+
+    CBRough rough;
+    ComPtr<ID3D11Buffer> cbRough;                    // b1, 밉마다 내용 교체
+    
+    D3D11_BUFFER_DESC cbRoughDesc{};
+    cbRoughDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbRoughDesc.ByteWidth = sizeof(CBRough);
+    cbRoughDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    hr = gfx.device->CreateBuffer(&cbRoughDesc, nullptr, cbRough.GetAddressOf());
+    if (FAILED(hr)) return hr;
+
+    ShaderSet pref;                                  // prefilter.hlsl의 VS+PS
+    hr = CreateShaderSet(gfx.device.Get(), L"pref.hlsl", pref);
+    if (FAILED(hr)) return hr;
+    
+    gfx.context->VSSetShader(pref.vs.Get(), nullptr, 0);
+    gfx.context->PSSetShader(pref.ps.Get(), nullptr, 0);
+    gfx.context->PSSetConstantBuffers(1, 1, cbRough.GetAddressOf());
+    for (int i = 0; i < prefMips; ++i)
+    {
+        float res = (float)prefSize / pow(2, i);
+        tempViewport.Width = res;
+        tempViewport.Height = res;
+        gfx.context->RSSetViewports(1, &tempViewport);
+        float roughness = (float)i / (float)(prefMips - 1);
+        rough.roughness = roughness;
+        gfx.context->UpdateSubresource(cbRough.Get(), 0, nullptr, &rough, 0, 0);
+        
+        for (int j = 0; j < 6; ++j)
+        {
+            gfx.context->UpdateSubresource(cbFace.Get(), 0, nullptr, &faces[j], 0, 0);
+            gfx.context->OMSetRenderTargets(1, prefRTV[i][j].GetAddressOf(), nullptr);
+            gfx.context->Draw(3, 0);
+        }
+    }
+    
+    // ── brdf lut: 생성 ──
+    const int brdfSize = 512;
+    
+    D3D11_TEXTURE2D_DESC brdfDesc{};
+    brdfDesc.Width = brdfSize;
+    brdfDesc.Height = brdfSize;
+    brdfDesc.MipLevels = 1;
+    brdfDesc.ArraySize = 1;
+    brdfDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+    brdfDesc.SampleDesc.Count = 1;
+    brdfDesc.Usage = D3D11_USAGE_DEFAULT;
+    brdfDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    hr = gfx.device->CreateTexture2D(&brdfDesc, nullptr, env.brdfTex.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    
+    hr = gfx.device->CreateShaderResourceView(env.brdfTex.Get(), nullptr, env.brdfSRV.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    ComPtr<ID3D11RenderTargetView> brdfRTV;
+    hr = gfx.device->CreateRenderTargetView(env.brdfTex.Get(), nullptr, brdfRTV.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    ShaderSet brdf;
+    hr = CreateShaderSet(gfx.device.Get(), L"brdf.hlsl", brdf);
+    if (FAILED(hr)) return hr;
+    
+    D3D11_VIEWPORT brdfViewport{};
+    brdfViewport.Width = (float)brdfSize;
+    brdfViewport.Height = (float)brdfSize;
+    brdfViewport.MaxDepth = 1.0f;
+    gfx.context->RSSetViewports(1, &brdfViewport);
+    gfx.context->VSSetShader(brdf.vs.Get(), nullptr, 0);
+    gfx.context->PSSetShader(brdf.ps.Get(), nullptr, 0);
+    gfx.context->OMSetRenderTargets(1, brdfRTV.GetAddressOf(), nullptr);
+    gfx.context->Draw(3, 0);
+    
+    // 기존 Viewport, RTV로 되돌리기
+    gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), gfx.dsv.Get());
+    gfx.context->RSSetViewports(1, &currentViewport);
+    
+    return S_OK;
+}
+
 // 정점 버퍼 ~ 셰이더 ~ 입력 레이아웃 생성 후 파이프라인에 바인딩
 HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshResources& mesh)
 {
@@ -352,8 +654,8 @@ HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshReso
     if (FAILED(hr))
         return hr;
     
-    int w = 0, h = 0, channels = 0;                                 // 새 변수: 이미지 크기와 원래 채널 수를 받을 자리
-    unsigned char* data = stbi_load("texture.png", &w, &h, &channels, 4);  // 새 변수: 디코딩된 픽셀의 CPU 메모리 주소
+    int w = 0, h = 0, channels = 0;                                 // 이미지 크기와 원래 채널 수를 받을 자리
+    unsigned char* data = stbi_load("texture.png", &w, &h, &channels, 4);  // 디코딩된 픽셀의 CPU 메모리 주소
     if (data == nullptr)
     {
         OutputDebugStringA(stbi_failure_reason());
@@ -372,7 +674,7 @@ HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshReso
 
     D3D11_SUBRESOURCE_DATA texData{};
     texData.pSysMem     = data;
-    texData.SysMemPitch = w * 4;     // 새로 등장하는 필드
+    texData.SysMemPitch = w * 4;     // 한 줄의 바이트 수 (RGBA 4바이트 × 가로 픽셀)
     
     hr = device->CreateTexture2D(&texDesc, &texData, mesh.texture.GetAddressOf());
     if (FAILED(hr))
@@ -385,7 +687,7 @@ HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshReso
         return hr;
     
     D3D11_SAMPLER_DESC sampDesc{};
-    sampDesc.Filter   = D3D11_FILTER_MIN_MAG_MIP_POINT;   // 일단 이걸로
+    sampDesc.Filter   = D3D11_FILTER_MIN_MAG_MIP_POINT;   // 가장 가까운 텍셀 그대로 (보간 없음)
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
     sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
     sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -415,62 +717,13 @@ HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshReso
     nInit.SysMemPitch = nw * 4;
 
     hr = device->CreateTexture2D(&nDesc, &nInit, mesh.normalTexture.GetAddressOf());
-    stbi_image_free(nData);          // 복사된 뒤라 해제 가능 (D-4에서 확인한 내용)
+    stbi_image_free(nData);          // GPU로 복사된 뒤라 CPU 쪽 픽셀은 해제해도 됨
     if (FAILED(hr)) 
-        return hr;
-    
-    const char* faceFiles[6] = { "cube_px.png", "cube_nx.png", "cube_py.png",
-                             "cube_ny.png", "cube_pz.png", "cube_nz.png" };   // D3D11 면 순서: +X, -X, +Y, -Y, +Z, -Z
-
-    stbi_uc* facePixels[6] = {};                  // 새 변수: 면별 픽셀 포인터
-    int comp = 0;
-    for (int i = 0; i < 6; ++i)
-    {
-        facePixels[i] = stbi_load(faceFiles[i], &w, &h, &comp, 4);
-        if (!facePixels[i])
-        {
-            if (facePixels[i] == nullptr) { OutputDebugStringA(stbi_failure_reason()); return E_FAIL; }
-        }
-    }
-
-    D3D11_TEXTURE2D_DESC cubeDesc{};
-    cubeDesc.Width = w;
-    cubeDesc.Height = h;
-    cubeDesc.MipLevels = 1;
-    cubeDesc.ArraySize = 6;
-    cubeDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;           // 색 이미지라 texture.png와 같은 이유로 _SRGB
-    cubeDesc.SampleDesc.Count = 1;
-    cubeDesc.Usage = D3D11_USAGE_IMMUTABLE;
-    cubeDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    cubeDesc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
-
-    D3D11_SUBRESOURCE_DATA cubeInit[6] = {};                     // 새 변수: 면마다 하나씩
-    for (int i = 0; i < 6; ++i)
-    {
-        cubeInit[i].pSysMem = facePixels[i];
-        cubeInit[i].SysMemPitch = w * 4;                          // ← 직접 작성
-    }
-
-    hr = device->CreateTexture2D(&cubeDesc, cubeInit, mesh.cubeTex.GetAddressOf());
-    // HRESULT 검사 필요
-    if (FAILED(hr))
-        return hr;
-    
-    for (int i = 0; i < 6; ++i) stbi_image_free(facePixels[i]);  // CreateTexture2D 뒤라 안전
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC cubeSrvDesc{};
-    cubeSrvDesc.Format = cubeDesc.Format;
-    cubeSrvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;                            // ← 직접 작성: TEXTURECUBE
-    cubeSrvDesc.TextureCube.MostDetailedMip = 0;
-    cubeSrvDesc.TextureCube.MipLevels = 1;
-
-    hr = device->CreateShaderResourceView(mesh.cubeTex.Get(), &cubeSrvDesc, mesh.cubeSRV.GetAddressOf());
-    if (FAILED(hr))
         return hr;
     
     hr = device->CreateShaderResourceView(mesh.normalTexture.Get(), nullptr, mesh.normalTextureSRV.GetAddressOf());
     if (FAILED(hr)) return hr;
-
+    
     context->IASetInputLayout(mesh.inputLayout.Get());
     context->IASetVertexBuffers(0, 1, mesh.mesh.vb.GetAddressOf(), &stride, &offset);
     context->IASetIndexBuffer(mesh.mesh.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
@@ -480,8 +733,12 @@ HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshReso
     context->PSSetShaderResources(0, 1, mesh.textureSRV.GetAddressOf());
     context->PSSetShaderResources(1, 1, mesh.normalTextureSRV.GetAddressOf());   // t1
     context->PSSetSamplers(0, 1, mesh.samplerState.GetAddressOf());
-    
-    context->PSSetShaderResources(2, 1, mesh.cubeSRV.GetAddressOf());   // t2
+
+    context->PSSetSamplers(1, 1, mesh.env.linearSampler.GetAddressOf());   // s1 = IBL용 선형
+    context->PSSetShaderResources(2, 1, mesh.env.cubeSRV.GetAddressOf());   // t2
+    context->PSSetShaderResources(3, 1, mesh.env.irrSRV.GetAddressOf());   // t3 = irradiance
+    context->PSSetShaderResources(4, 1, mesh.env.prefSRV.GetAddressOf());   // t4 = prefiltered
+    context->PSSetShaderResources(5, 1, mesh.env.brdfSRV.GetAddressOf());   // t5 = BRDF LUT
     return S_OK;
 }
 
@@ -512,7 +769,7 @@ void CameraMovement(Camera& camera, POINT& lastMouse, float dt)
 }
 
 template <typename T>
-void UpdateCB(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, const T& data)   // 새 함수: 상수 버퍼 내용 덮어쓰기
+void UpdateCB(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, const T& data)   // 상수 버퍼 내용 덮어쓰기
 {
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
@@ -533,7 +790,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return 1;
     
+    Environment env;
+    hr = InitEnvironment(gfx, env);
+    if (FAILED(hr))
+        return 1;
+    
     MeshResources sphere;
+    sphere.env = env;
     uint16_t stack = 16;
     uint16_t slice = 32;
     std::vector<Vertex> sphereVert;
@@ -545,6 +808,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr)) return 1;
     
     MeshResources cube;
+    cube.env = env;
     std::vector<Vertex> cubeVert;
     std::vector<uint16_t> cubeIdx;
     GenerateCube(cubeVert, cubeIdx);
@@ -564,8 +828,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
 
-    ComPtr<ID3D11Buffer> cbMaterial;                 // 새 변수: 재질 값을 담는 GPU 버퍼
-    CBMaterial mat{ 0.0f, 0.5f, 1.0f, 1.0f};            // 새 변수: 초기 재질 (비금속, 중간 거칠기)
+    ComPtr<ID3D11Buffer> cbMaterial;                 // 재질 값을 담는 GPU 버퍼
+    CBMaterial mat{ 0.0f, 0.5f, 1.0f, 1.0f};            // 초기 재질 (비금속, 중간 거칠기)
     
     D3D11_BUFFER_DESC matDesc{};
     matDesc.ByteWidth = sizeof(CBMaterial);
@@ -627,7 +891,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         viewport.TopLeftY = 0.0f;
         viewport.Width    = 1280.0f;
         viewport.Height   = 720.0f;
-        viewport.MinDepth = 0.0f;     // 깊이 범위, 지금은 이 값 그대로 (2-3에서 다룸)
+        viewport.MinDepth = 0.0f;     // 깊이 범위: 셰이더의 깊이 0~1을 깊이 버퍼에 0~1 그대로 기록 (가까울수록 0, 멀수록 1)
         viewport.MaxDepth = 1.0f;
 
         gfx.context->RSSetViewports(1, &viewport);
@@ -641,15 +905,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             1.0f
         };
         
-        // 이번 단계에서는 카메라 값을 코드에 고정해서 써요 (단계 B에서 카메라로 분리)
         // 프로그램 시작 후 흐른 시간(초)
         const float totalTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
-        const float dt = totalTime - prevTime;          // 새 변수: 이번 프레임에 흐른 시간(초)
+        const float dt = totalTime - prevTime;          // 이번 프레임에 흐른 시간(초)
         CameraMovement(camera, lastMouse, totalTime - prevTime);
         prevTime = totalTime;
         XMMATRIX world = XMMatrixRotationY(totalTime);
         CBTransform cb;
-        XMStoreFloat4x4(&cb.wvp, world * camera.View() * camera.Projection());   // 곱셈 순서 주의, 아래 설명
+        XMStoreFloat4x4(&cb.wvp, world * camera.View() * camera.Projection());   // row-vector 방식이라 World → View → Projection 순서로 곱함
         XMStoreFloat4x4(&cb.world, world);
         cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
         UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
@@ -678,7 +941,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->PSSetConstantBuffers(0, 1, cbTransform.GetAddressOf());  // PS도 b0(cameraPos)를 읽어요
         gfx.context->PSSetConstantBuffers(1, 1, cbMaterial.GetAddressOf());   // b1 = 재질
         
-        // 루프 안, DrawIndexed 전
+        // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
         if (GetAsyncKeyState('1') & 0x8000) usePbr = false;
         if (GetAsyncKeyState('2') & 0x8000) usePbr = true;
         if (GetAsyncKeyState('3') & 0x8000) { useGrid = false; useSphere = false; }
@@ -689,7 +952,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         const float useNrm = (GetAsyncKeyState('N') & 0x8000) ? 0.0f : 1.0f;   // N을 누르고 있는 동안 노멀맵 끔
         mat.useAlbedoTex = useTex;  mat.useNormalMap = useNrm;
         
-        const ShaderSet& cur = usePbr ? curMesh.pbr : curMesh.phong;  // 새 변수: 이번 프레임에 쓸 세트 (복사 아님, 참조)
+        const ShaderSet& cur = usePbr ? curMesh.pbr : curMesh.phong;  // 이번 프레임에 쓸 세트 (복사 아님, 참조)
         gfx.context->VSSetShader(cur.vs.Get(), nullptr, 0);
         gfx.context->PSSetShader(cur.ps.Get(), nullptr, 0);
         
