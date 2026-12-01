@@ -44,6 +44,17 @@ struct ShaderSet                          // 한 파일에서 나온 VS+PS 한 �
     ComPtr<ID3D11PixelShader>  ps;
 };
 
+struct ShadowMap
+{
+    ComPtr<ID3D11Texture2D> shadowTex;
+    ComPtr<ID3D11DepthStencilView> shadowDSV;
+    ComPtr<ID3D11ShaderResourceView> shadowSRV;
+    ComPtr<ID3D11RasterizerState> shadowRS;
+    ComPtr<ID3D11SamplerState> cmpSampler;
+    UINT shadowMapSize;
+    ShaderSet shadowShaders;
+};
+
 // 삼각형 그리기에 필요한 리소스들
 struct MeshResources
 {
@@ -65,6 +76,7 @@ struct CBTransform
     XMFLOAT4X4 world;   // 월드 행렬 (N을 월드 공간으로 바꾸는 데 쓰려고)
     XMFLOAT3   cameraPos;   // 월드 공간 카메라 위치 (V 계산용)
     float      pad;         // 상수 버퍼 크기를 16의 배수로 맞추는 패딩
+    XMFLOAT4X4 lightViewProj;   // 월드 → 광원 클립 공간 (64+64+16+64 = 208, 16의 배수)
 };
 
 struct CBMaterial
@@ -614,6 +626,79 @@ HRESULT InitEnvironment(Graphics& gfx, Environment& env)
     return S_OK;
 }
 
+HRESULT InitShadow(Graphics& gfx, ShadowMap& shadowMap)
+{
+    shadowMap.shadowMapSize = 2048;   // 새 변수: 그림자 맵 해상도. 패스 1 뷰포트에도 다시 씀
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = shadowMap.shadowMapSize;
+    sd.Height = shadowMap.shadowMapSize;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_R32_TYPELESS;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_DEFAULT;
+    sd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = gfx.device->CreateTexture2D(&sd, nullptr, shadowMap.shadowTex.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+    dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    dsvDesc.Texture2D.MipSlice = 0;
+    
+    hr = gfx.device->CreateDepthStencilView(shadowMap.shadowTex.Get(), &dsvDesc, shadowMap.shadowDSV.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MipLevels = sd.MipLevels;
+    srvDesc.Texture2D.MostDetailedMip = 0;
+    
+    hr = gfx.device->CreateShaderResourceView(shadowMap.shadowTex.Get(), &srvDesc, shadowMap.shadowSRV.GetAddressOf());
+    if (FAILED(hr)) return hr;
+
+    D3D11_RASTERIZER_DESC rsDesc{};
+    rsDesc.FillMode              = D3D11_FILL_SOLID;
+    rsDesc.CullMode              = D3D11_CULL_BACK;
+    rsDesc.FrontCounterClockwise = FALSE;
+    rsDesc.DepthClipEnable       = TRUE;
+    rsDesc.DepthBias             = 0;
+    rsDesc.SlopeScaledDepthBias = 1.0f;
+    rsDesc.DepthBiasClamp        = 0.0f;
+    
+    hr = gfx.device->CreateRasterizerState(&rsDesc, shadowMap.shadowRS.GetAddressOf());
+    if (FAILED(hr)) 
+        return hr;
+    
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    sampDesc.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_BORDER;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_BORDER;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+    sampDesc.BorderColor[0] = 1.0f;
+    sampDesc.BorderColor[1] = 1.0f;
+    sampDesc.BorderColor[2] = 1.0f;
+    sampDesc.BorderColor[3] = 1.0f;
+    sampDesc.MinLOD = D3D11_FLOAT32_MAX;
+    
+    hr = gfx.device->CreateSamplerState(&sampDesc, shadowMap.cmpSampler.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    gfx.context->PSSetSamplers(2, 1, shadowMap.cmpSampler.GetAddressOf());   // s2 = 그림자 비교용
+    
+    ShaderSet shadow;
+    hr = CreateShaderSet(gfx.device.Get(), L"shadow.hlsl", shadow);
+    if (FAILED(hr)) 
+        return hr;
+    shadowMap.shadowShaders = shadow;
+    
+    return S_OK;
+}
+
 // 정점 버퍼 ~ 셰이더 ~ 입력 레이아웃 생성 후 파이프라인에 바인딩
 HRESULT SetUpMeshes(ID3D11Device* device, ID3D11DeviceContext* context, MeshResources& mesh)
 {
@@ -768,6 +853,21 @@ void CameraMovement(Camera& camera, POINT& lastMouse, float dt)
     lastMouse = mouse;                       // 버튼 안 눌러도 매 프레임 갱신
 }
 
+XMMATRIX CalcLightTransform()
+{
+    XMVECTOR lightDir = XMVector3Normalize(XMVectorSet(-1.0f, -1.0f, 0.0f, 0)); // 빛이 "진행하는" 방향 (광원→물체)
+    XMVECTOR target   = XMVectorSet(0, 0, 0, 1);                 // 장면 중심
+    float    dist     = 20.0f;                                   // 중심에서 물러날 거리
+    XMVECTOR eye      = target - lightDir * dist;                // 빛이 오는 쪽으로 물러남
+    XMVECTOR up       = XMVectorSet(0, 1, 0, 0);
+    float r = 8;
+    XMMATRIX lightView = XMMatrixLookAtLH(eye, target, up);
+    XMMATRIX lightProj = XMMatrixOrthographicLH(2 * r, 2 * r, dist - r, dist + r);
+    XMMATRIX lightViewProj = lightView * lightProj;
+    
+    return lightViewProj;
+}
+
 template <typename T>
 void UpdateCB(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, const T& data)   // 상수 버퍼 내용 덮어쓰기
 {
@@ -843,6 +943,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
     
+    gfx.context->VSSetConstantBuffers(0, 1, cbTransform.GetAddressOf()); // 슬롯 b0
+    gfx.context->PSSetConstantBuffers(0, 1, cbTransform.GetAddressOf());  // PS도 b0(cameraPos)를 읽어요
+    gfx.context->PSSetConstantBuffers(1, 1, cbMaterial.GetAddressOf());   // b1 = 재질
+    
     Camera camera;
     
     MSG message{};
@@ -856,6 +960,58 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool useSphere = false;
     bool useGrid = false;
     MeshResources curMesh = cube;
+    
+    ShadowMap shadowMap;
+    hr = InitShadow(gfx, shadowMap);
+    if (FAILED(hr))
+        return hr;
+    
+    const XMMATRIX lightVP = CalcLightTransform();   // 광원 View*Proj
+    
+    // 새 변수: drawScene — "무엇을 그릴지"만 담은 람다. 패스 상태(RTV/DSV/뷰포트/셰이더)는 바깥에서 정함
+    auto drawScene = [&](const XMMATRIX& viewProj)
+    {
+        UINT stride = sizeof(Vertex), offset = 0;
+
+        // 1) 구 격자 (기존 코드에서 카메라 행렬 자리만 viewProj로)
+        gfx.context->IASetVertexBuffers(0, 1, sphere.mesh.vb.GetAddressOf(), &stride, &offset);
+        gfx.context->IASetIndexBuffer(sphere.mesh.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+
+        const int N = 5;
+        const float spacing = 1.2f;
+        const float mid = (N - 1) * 0.5f;
+        for (int row = 0; row < N; ++row)
+            for (int col = 0; col < N; ++col)
+            {
+                CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
+                              mat.useAlbedoTex, mat.useNormalMap };
+                XMMATRIX w = XMMatrixTranslation((col - mid) * spacing, (mid - row) * spacing, 0.0f);
+
+                CBTransform t;
+                XMStoreFloat4x4(&t.wvp, w * viewProj);     // ← 바뀐 곳: 카메라 View*Proj 대신 인자
+                XMStoreFloat4x4(&t.world, w);
+                t.cameraPos = camera.position;
+                XMStoreFloat4x4(&t.lightViewProj, lightVP);
+                UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
+                UpdateCB(gfx.context.Get(), cbMaterial.Get(), m);
+                gfx.context->DrawIndexed(sphere.mesh.indexCount, 0, 0);
+            }
+
+        // 2) 바닥 (새로 추가)
+        gfx.context->IASetVertexBuffers(0, 1, cube.mesh.vb.GetAddressOf(), &stride, &offset);
+        gfx.context->IASetIndexBuffer(cube.mesh.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        XMMATRIX floorW = XMMatrixScaling(8.0f, 0.2f, 8.0f) * XMMatrixTranslation(0.0f, -3.0f, 0.0f);   // -3.5 → -3.0
+        CBMaterial floorMat{ 0.0f, 0.5f, mat.useAlbedoTex, mat.useNormalMap };   // 비금속, 중간 거칠기
+
+        CBTransform ft;
+        XMStoreFloat4x4(&ft.wvp, floorW * viewProj);
+        XMStoreFloat4x4(&ft.world, floorW);
+        ft.cameraPos = camera.position;
+        XMStoreFloat4x4(&ft.lightViewProj, lightVP);
+        UpdateCB(gfx.context.Get(), cbTransform.Get(), ft);
+        UpdateCB(gfx.context.Get(), cbMaterial.Get(), floorMat);
+        gfx.context->DrawIndexed(cube.mesh.indexCount, 0, 0);
+    };
     
     while (isRunning)
     {
@@ -880,20 +1036,38 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             WaitMessage();
             continue;
         }
+        
+        D3D11_VIEWPORT viewport{};
+        viewport.TopLeftX = 0.0f;
+        viewport.TopLeftY = 0.0f;
+        viewport.MinDepth = 0.0f;     // 깊이 범위: 셰이더의 깊이 0~1을 깊이 버퍼에 0~1 그대로 기록 (가까울수록 0, 멀수록 1)
+        viewport.MaxDepth = 1.0f;
+        
+        // [그림자 패스 맨 앞] — OMSetRenderTargets(0, nullptr, shadowDSV)보다 먼저
+        ID3D11ShaderResourceView* nullSRV = nullptr;
+        gfx.context->PSSetShaderResources(6, 1, &nullSRV);    // t6 해제
+        gfx.context->OMSetRenderTargets(0, nullptr, shadowMap.shadowDSV.Get());
+        gfx.context->ClearDepthStencilView(shadowMap.shadowDSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        
+        viewport.Width = shadowMap.shadowMapSize;
+        viewport.Height = shadowMap.shadowMapSize;
+        gfx.context->RSSetViewports(1, &viewport);
+        
+        // 그림자 패스: 바깥에서 DSV·뷰포트·VS(shadow)·PS(nullptr)를 정한 뒤
+        gfx.context->VSSetShader(shadowMap.shadowShaders.vs.Get(), nullptr, 0);
+        gfx.context->RSSetState(shadowMap.shadowRS.Get());
+        gfx.context->PSSetShader(nullptr, nullptr, 0);
+        
+        drawScene(lightVP);
 
         // 플립 방식의 Present 이후에는 다시 연결해 줍니다.
         ID3D11RenderTargetView* targets[] = { gfx.rtv.Get() };
         gfx.context->OMSetRenderTargets(1, targets, gfx.dsv.Get());
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
-
-        D3D11_VIEWPORT viewport{};
-        viewport.TopLeftX = 0.0f;
-        viewport.TopLeftY = 0.0f;
+        gfx.context->PSSetShaderResources(6, 1, shadowMap.shadowSRV.GetAddressOf());   // t6 = 그림자 맵
+        
         viewport.Width    = 1280.0f;
         viewport.Height   = 720.0f;
-        viewport.MinDepth = 0.0f;     // 깊이 범위: 셰이더의 깊이 0~1을 깊이 버퍼에 0~1 그대로 기록 (가까울수록 0, 멀수록 1)
-        viewport.MaxDepth = 1.0f;
-
         gfx.context->RSSetViewports(1, &viewport);
 
         const bool spaceHeld = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
@@ -936,11 +1110,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         LogPipelineState(gfx.context.Get());
         
-        gfx.context->VSSetConstantBuffers(0, 1, cbTransform.GetAddressOf()); // 슬롯 b0
-        
-        gfx.context->PSSetConstantBuffers(0, 1, cbTransform.GetAddressOf());  // PS도 b0(cameraPos)를 읽어요
-        gfx.context->PSSetConstantBuffers(1, 1, cbMaterial.GetAddressOf());   // b1 = 재질
-        
         // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
         if (GetAsyncKeyState('1') & 0x8000) usePbr = false;
         if (GetAsyncKeyState('2') & 0x8000) usePbr = true;
@@ -954,35 +1123,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         const ShaderSet& cur = usePbr ? curMesh.pbr : curMesh.phong;  // 이번 프레임에 쓸 세트 (복사 아님, 참조)
         gfx.context->VSSetShader(cur.vs.Get(), nullptr, 0);
+        gfx.context->RSSetState(sphere.rasterizerState.Get());
         gfx.context->PSSetShader(cur.ps.Get(), nullptr, 0);
         
         UINT stride = sizeof(Vertex), offset = 0;                 // 루프 안에서 새로 선언 (SetUpTriangle의 것과 별개 변수)
         if (useGrid)
         {
-            gfx.context->IASetVertexBuffers(0, 1, sphere.mesh.vb.GetAddressOf(), &stride, &offset);
-            gfx.context->IASetIndexBuffer(sphere.mesh.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-
-            const int N = 5;                 // 5×5
-            const float spacing = 1.2f;      // 구 지름이 1.0이라 약간 띄움
-            const float mid = (N - 1) * 0.5f;           // 가운데 인덱스 = 2.0
-            
-            for (int row = 0; row < N; ++row)           // 세로 = roughness (위쪽이 매끈)
-                for (int col = 0; col < N; ++col)       // 가로 = metallic (왼쪽이 비금속)
-                {
-                    CBMaterial m{ col / (float)(N - 1),
-                        0.1f + 0.9f * row / (N - 1), mat.useAlbedoTex, mat.useNormalMap };                 // metallic: 0~1을 5단계, roughness: 0.1~1.0 5단계
-                    XMMATRIX w = XMMatrixTranslation((col - mid) * spacing, 
-                        (mid - row) * spacing, 0.0f); // 격자 중앙이 원점이 되게 (x는 col, y는 row 기준)
-
-                    CBTransform t;
-                    XMStoreFloat4x4(&t.wvp, w * camera.View() * camera.Projection());
-                    XMStoreFloat4x4(&t.world, w);
-                    t.cameraPos = camera.position;
-
-                    UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
-                    UpdateCB(gfx.context.Get(), cbMaterial.Get(), m);
-                    gfx.context->DrawIndexed(sphere.mesh.indexCount, 0, 0);
-                }
+            drawScene(camera.View() * camera.Projection());
         }
         else
         {

@@ -160,6 +160,7 @@
     <None Include="pbr.hlsl" />
     <None Include="phong.hlsl" />
     <None Include="brdf.hlsl" />
+    <None Include="shadow.hlsl" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="data.h" />

@@ -1,5 +1,5 @@
 struct VSInput  { float3 pos : POSITION; float2 uv : TEXCOORD0; float3 normal : NORMAL; float3 tangent : TANGENT; };
-struct VSOutput { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float3 normal : TEXCOORD1; float3 worldPos : TEXCOORD2; float3 tangent : TEXCOORD3; };
+struct VSOutput { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float3 normal : TEXCOORD1; float3 worldPos : TEXCOORD2; float3 tangent : TEXCOORD3; float4 lightPos : TEXCOORD4;};
 
 Texture2D    gTex  : register(t0);   // SRV가 연결될 슬롯 t0
 SamplerState gSamp : register(s0);   // 샘플러가 연결될 슬롯 s0
@@ -11,6 +11,7 @@ cbuffer CBTransform : register(b0) // C++의 슬롯 0과 대응
     row_major float4x4 world;   // C++ 쪽 순서와 같아야 해요
     float3 cameraPos;   // C++ 필드와 같은 순서
     float  pad;
+    row_major float4x4 lightViewProj;
 };
 
 cbuffer CBMaterial : register(b1)
@@ -24,7 +25,9 @@ TextureCube gEnv : register(t2);   // 원본 환경 큐브맵 (C++ t2). Texture2
 TextureCube gIrr : register(t3);   // 구운 irradiance 큐브맵 (C++ t3)
 TextureCube gPref : register(t4);   // 구운 prefilter 큐브맵 (C++ t4)
 Texture2D gBrdf : register(t5);   // 구운 brdf lut 큐브맵 (C++ t5)
+Texture2D gShadow : register(t6); // shadow 맵 (C++ t6)
 SamplerState gLinear : register(s1);   // IBL 조회용
+SamplerComparisonState gShadowCmp : register(s2);   // 일반 SamplerState와 타입이 다름
 
 VSOutput VSMain(VSInput input)
 {
@@ -33,6 +36,7 @@ VSOutput VSMain(VSInput input)
     output.uv = input.uv;
     output.normal = mul(input.normal, world).xyz;
     output.worldPos = mul(float4(input.pos, 1.0f), world).xyz;
+    output.lightPos = mul(float4(output.worldPos, 1.0f), lightViewProj);
     output.tangent = mul(float4(input.tangent, 0.0f), world).xyz;
     return output;
 }
@@ -90,14 +94,15 @@ float4 PSMain(VSOutput input) : SV_Target
     float3 diffuse = kD * albedo / PI;                  // /π는 확산을 에너지 보존에 맞추는 값
 
     float3 lightColor = float3(3.0f, 3.0f, 3.0f);       // 광원 세기 (눈에 맞춰 조절하는 값이에요)
+    float3 direct = (diffuse + spec) * lightColor * NdotL;
     
-    // ── 간접광: 확산 (기존) ──
+    // ── 간접광: 확산 ──
     float3 F_amb = F0 + (max(1.0f - roughness, F0) - F0) * pow(1.0f - NdotV, 5.0f);
     float3 kD_amb = (1.0f - F_amb) * (1.0f - metallic);
     float3 irradiance = gIrr.Sample(gLinear, N).rgb;
     float3 diffIBL = kD_amb * irradiance * albedo;
 
-    // ── 간접광: 반사 (새로 추가) ──
+    // ── 간접광: 반사 ──
     float3 Renv = reflect(-V, N);                                         // 조회 키 = R
     float3 prefColor = gPref.SampleLevel(gLinear, Renv, roughness * 4.0f).rgb;   // roughness → 밉 (밉 5개라 최대 4)
     float2 ab = gBrdf.Sample(gLinear, float2(NdotV, roughness)).rg;       // LUT: 가로 NdotV, 세로 roughness
@@ -105,8 +110,28 @@ float4 PSMain(VSOutput input) : SV_Target
 
     float3 ambient = diffIBL + specIBL;
 
+    // ── 그림자 기본 ──
+    float3 ndc = (input.lightPos / input.lightPos.w).xyz;
+    float2 uv  = float2(ndc.x * 0.5f + 0.5f, -ndc.y * 0.5f + 0.5f);
+    static const float bias = 0.001f;   // 깊이를 이만큼 봐줌
+    
+    // float mapDepth = gShadow.SampleLevel(gSamp, uv, 0).r;   // gSamp는 POINT. 선형 보간하면 4-1에서 본 '실재하지 않는 깊이'가 됨
+    // float shadow = (mapDepth < ndc.z - bias) ? 1.0f : 0.0f;
+    //
+    // if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f)
+    //     shadow = 0.0f;
+    
+    // ── 그림자 PCF ──
+    static const float texel = 1.0f / 2048.0f;
+    float lit = 0.0f;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x)
+            lit += gShadow.SampleCmpLevelZero(gShadowCmp, uv + float2(x, y) * texel, ndc.z - bias);
+    lit /= 9.0f;
+    float shadow = 1.0f - lit;
+    
     // ── 합치기: 직접광 + 간접광 ──
-    float3 color = (diffuse + spec) * lightColor * NdotL + ambient;
+    float3 color = direct * (1-shadow) + ambient;
     return float4(color, 1.0f);
 }
 
