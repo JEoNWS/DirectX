@@ -147,7 +147,7 @@ HRESULT Environment::BakeIrradiance(Graphics& gfx, ID3D11Buffer* cbFace)
     irrDesc.Height = irrH;
     irrDesc.MipLevels = 1;
     irrDesc.ArraySize = 6;
-    irrDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;           // 색 이미지라 texture.png와 같은 이유로 _SRGB
+    irrDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     irrDesc.SampleDesc.Count = 1;
     irrDesc.Usage = D3D11_USAGE_DEFAULT;
     irrDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -218,7 +218,7 @@ HRESULT Environment::BakePrefiltered(Graphics& gfx, ID3D11Buffer* cbFace)
     prefDesc.Height = prefSize;
     prefDesc.MipLevels = prefMips;                    // irradiance와 다른 점: 밉 5개
     prefDesc.ArraySize = 6;
-    prefDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    prefDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     prefDesc.SampleDesc.Count = 1;
     prefDesc.Usage = D3D11_USAGE_DEFAULT;
     prefDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;

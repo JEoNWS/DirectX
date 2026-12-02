@@ -94,7 +94,8 @@ float4 PSMain(VSOutput input) : SV_Target
     float3 diffuse = kD * albedo / PI;                  // /π는 확산을 에너지 보존에 맞추는 값
 
     float3 lightColor = float3(3.0f, 3.0f, 3.0f);       // 광원 세기 (눈에 맞춰 조절하는 값이에요)
-    float3 direct = (diffuse + spec) * lightColor * NdotL;
+    float lightIntensity = 4.0f;
+    float3 direct = (diffuse + spec) * lightColor * NdotL * lightIntensity;
     
     // ── 간접광: 확산 ──
     float3 F_amb = F0 + (max(1.0f - roughness, F0) - F0) * pow(1.0f - NdotV, 5.0f);

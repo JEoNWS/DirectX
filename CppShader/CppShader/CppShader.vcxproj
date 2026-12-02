@@ -156,6 +156,7 @@
   <ItemGroup>
     <ClCompile Include="common.cpp" />
     <ClCompile Include="mesh.cpp" />
+    <ClCompile Include="PostProcess.cpp" />
     <ClCompile Include="ShadowPass.cpp" />
     <ClCompile Include="Environment.cpp" />
     <ClCompile Include="Material.cpp" />
@@ -167,10 +168,12 @@
     <None Include="phong.hlsl" />
     <None Include="brdf.hlsl" />
     <None Include="shadow.hlsl" />
+    <None Include="tonemap.hlsl" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="common.h" />
     <ClInclude Include="mesh.h" />
+    <ClInclude Include="PostProcess.h" />
     <ClInclude Include="ShadowPass.h" />
     <ClInclude Include="Environment.h" />
     <ClInclude Include="Material.h" />

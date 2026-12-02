@@ -8,6 +8,7 @@
 #include <chrono>
 
 #define STB_IMAGE_IMPLEMENTATION
+#include "PostProcess.h"
 #include "stb_image.h"
 
 #pragma comment(lib, "d3d11.lib")
@@ -440,6 +441,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->DrawIndexed(cube.indexCount, 0, 0);
     };
     
+    HdrPass hdr;
+    hr = hdr.InitHdr(gfx, 1280, 720);
+    if (FAILED(hr))
+        return hr;
+    
+    CBPost cbPost {1.0f, 0.0f};
+    
     while (isRunning)
     {
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
@@ -487,8 +495,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         drawScene(lightVP);
 
-        // 플립 방식의 Present 이후에는 다시 연결해 줍니다.
-        ID3D11RenderTargetView* targets[] = { gfx.rtv.Get() };
+        ID3D11RenderTargetView* targets[] = { hdr.rtv.Get() };
         gfx.context->OMSetRenderTargets(1, targets, gfx.dsv.Get());
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         gfx.context->PSSetShaderResources(6, 1, shadowMap.shadowSRV.GetAddressOf());   // t6 = 그림자 맵
@@ -518,8 +525,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
         UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
 
-        gfx.context->ClearRenderTargetView(gfx.rtv.Get(), background);
+        gfx.context->ClearRenderTargetView(hdr.rtv.Get(), background);
         gfx.context->ClearDepthStencilView(gfx.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        
+        if (GetAsyncKeyState('E')    & 0x8000) cbPost.exposure  += 0.5f * dt;
+        if (GetAsyncKeyState('Q')    & 0x8000) cbPost.exposure  -= 0.5f * dt;
+        cbPost.exposure = max(0.1f, cbPost.exposure);
+        float useMode = 0.0f;
+        if (GetAsyncKeyState('R') & 0x8000)
+            useMode = 0.0f;
+        else if (GetAsyncKeyState('Y') & 0x8000)
+            useMode = 2.0f;
+        else
+            useMode = 1.0f;
+        cbPost.mode = useMode;
+        UpdateCB(gfx.context.Get(), hdr.cbPost.Get(), cbPost);
         
         // 재질 조절 (↑↓ = metallic, ←→ = roughness)
         if (GetAsyncKeyState(VK_UP)    & 0x8000) mat.metallic  += 0.5f * dt;
@@ -532,7 +552,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
         wchar_t title[128];
-        swprintf_s(title, L"%s  metallic=%.2f  roughness=%.2f", usePbr ? L"PBR" : L"Phong", mat.metallic, mat.roughness);
+        swprintf_s(title, L"%s  metallic=%.2f  roughness=%.2f  exposure=%.2f", usePbr ? L"PBR" : L"Phong", mat.metallic, mat.roughness, cbPost.exposure);
         SetWindowTextW(window, title);
         
         LogPipelineState(gfx.context.Get());
@@ -565,6 +585,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             gfx.context->IASetIndexBuffer(curMesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
             gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
         }
+
+        gfx.context->PSSetConstantBuffers(2, 1, hdr.cbPost.GetAddressOf());
+        gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), nullptr);
+        gfx.context->VSSetShader(hdr.tonemap.vs.Get(), nullptr, 0);
+        gfx.context->PSSetShader(hdr.tonemap.ps.Get(), nullptr, 0);
+        gfx.context->PSSetShaderResources(6, 1, hdr.srv.GetAddressOf());    
+        gfx.context->Draw(3, 0);
         
         hr = gfx.swapChain->Present(1, 0);
         if (FAILED(hr))
