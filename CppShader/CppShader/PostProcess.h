@@ -5,18 +5,43 @@ struct CBPost
 {
     float exposure;
     float mode;
-    XMFLOAT2 padP;
+    float bloomStrength;   // 블룸 세기 (0이면 끔)
+    float padP;
 };
+
+struct RenderTexture              // "그릴 수도 있고 읽을 수도 있는 텍스처" 한 세트
+{
+    ComPtr<ID3D11Texture2D>          tex;   // 실제 저장소
+    ComPtr<ID3D11RenderTargetView>   rtv;   // 쓰기 창구
+    ComPtr<ID3D11ShaderResourceView> srv;   // 읽기 창구
+    UINT width = 0, height = 0;
+};
+
+struct CBBlur
+{
+    XMFLOAT2 texelDir;
+    XMFLOAT2 pad;
+};
+
+HRESULT CreateRenderTexture(Graphics& gfx, UINT w, UINT h, DXGI_FORMAT fmt, RenderTexture& out);
 
 class HdrPass
 {
 public:
-    ComPtr<ID3D11Texture2D> tex;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11ShaderResourceView> srv;
+    RenderTexture rt;
     ComPtr<ID3D11Buffer> cbPost;
-    UINT width = 0, height = 0;
     ShaderSet tonemap;
     
     HRESULT InitHdr(Graphics& gfx, UINT w, UINT h);
+};
+
+class BloomPass
+{
+public:
+    RenderTexture a, b;     // 핑퐁용 2장 (640×360)
+    ShaderSet bright;
+    ShaderSet blur;
+    ComPtr<ID3D11Buffer> cbBlur;
+
+    HRESULT InitBloom(Graphics& gfx, UINT w, UINT h);   // w,h = 원본 크기(1280,720)를 받아서 안에서 절반으로
 };

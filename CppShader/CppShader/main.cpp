@@ -446,7 +446,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
     
-    CBPost cbPost {1.0f, 0.0f};
+    CBPost cbPost {1.0f, 0.0f, 1.0f};
+    
+    BloomPass bloom;
+    hr = bloom.InitBloom(gfx, 1280, 720);
+    if (FAILED(hr))
+        return hr;
     
     while (isRunning)
     {
@@ -495,7 +500,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         drawScene(lightVP);
 
-        ID3D11RenderTargetView* targets[] = { hdr.rtv.Get() };
+        ID3D11RenderTargetView* targets[] = { hdr.rt.rtv.Get() };
         gfx.context->OMSetRenderTargets(1, targets, gfx.dsv.Get());
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         gfx.context->PSSetShaderResources(6, 1, shadowMap.shadowSRV.GetAddressOf());   // t6 = 그림자 맵
@@ -525,7 +530,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
         UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
 
-        gfx.context->ClearRenderTargetView(hdr.rtv.Get(), background);
+        gfx.context->ClearRenderTargetView(hdr.rt.rtv.Get(), background);
         gfx.context->ClearDepthStencilView(gfx.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         
         if (GetAsyncKeyState('E')    & 0x8000) cbPost.exposure  += 0.5f * dt;
@@ -539,6 +544,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         else
             useMode = 1.0f;
         cbPost.mode = useMode;
+        cbPost.bloomStrength = (GetAsyncKeyState('B') & 0x8000) ? 0.0f : 1.0f;   // B 누르는 동안 블룸 끔
         UpdateCB(gfx.context.Get(), hdr.cbPost.Get(), cbPost);
         
         // 재질 조절 (↑↓ = metallic, ←→ = roughness)
@@ -586,11 +592,49 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
         }
 
+        // ── bright pass ──
+        gfx.context->PSSetShaderResources(7, 1, &nullSRV);    // t7 해제
+        gfx.context->OMSetRenderTargets(1, bloom.a.rtv.GetAddressOf(), nullptr);
+        gfx.context->PSSetShaderResources(6, 1, hdr.rt.srv.GetAddressOf());    
+        viewport.Width = bloom.a.width;
+        viewport.Height = bloom.a.height;
+        gfx.context->RSSetViewports(1, &viewport);
+        gfx.context->VSSetShader(bloom.bright.vs.Get(), nullptr, 0);
+        gfx.context->PSSetShader(bloom.bright.ps.Get(), nullptr, 0);
+        gfx.context->Draw(3, 0);
+
+        // ── 블러 공통 (가로·세로 둘 다 같음) ──
+        gfx.context->VSSetShader(bloom.blur.vs.Get(), nullptr, 0);
+        gfx.context->PSSetShader(bloom.blur.ps.Get(), nullptr, 0);
+        gfx.context->PSSetConstantBuffers(3, 1, bloom.cbBlur.GetAddressOf());   // b3
+
+        CBBlur cbBlur{};   // 이번 패스 방향 (CPU 쪽 값)
+
+        // ── 블러 가로: a 읽기 → b 쓰기 ──
+        cbBlur.texelDir = { 1.0f / bloom.a.width, 0.0f };
+        UpdateCB(gfx.context.Get(), bloom.cbBlur.Get(), cbBlur);
+        gfx.context->OMSetRenderTargets(1, bloom.b.rtv.GetAddressOf(), nullptr);
+        gfx.context->PSSetShaderResources(7, 1, bloom.a.srv.GetAddressOf());    // t7
+        gfx.context->Draw(3, 0);
+
+        // ── 블러 세로: b 읽기 → a 쓰기 ──
+        cbBlur.texelDir = { 0.0f, 1.0f / bloom.a.height };
+        UpdateCB(gfx.context.Get(), bloom.cbBlur.Get(), cbBlur);
+        gfx.context->PSSetShaderResources(7, 1, &nullSRV);    // t7 해제
+        gfx.context->OMSetRenderTargets(1, bloom.a.rtv.GetAddressOf(), nullptr);
+        gfx.context->PSSetShaderResources(7, 1, bloom.b.srv.GetAddressOf());
+        gfx.context->Draw(3, 0);
+        
+        // ── 톤 매핑 ──
+        viewport.Width = hdr.rt.width;
+        viewport.Height = hdr.rt.height;
+        gfx.context->RSSetViewports(1, &viewport);
         gfx.context->PSSetConstantBuffers(2, 1, hdr.cbPost.GetAddressOf());
         gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), nullptr);
         gfx.context->VSSetShader(hdr.tonemap.vs.Get(), nullptr, 0);
         gfx.context->PSSetShader(hdr.tonemap.ps.Get(), nullptr, 0);
-        gfx.context->PSSetShaderResources(6, 1, hdr.srv.GetAddressOf());    
+        gfx.context->PSSetShaderResources(6, 1, hdr.rt.srv.GetAddressOf());
+        gfx.context->PSSetShaderResources(7, 1, bloom.a.srv.GetAddressOf());   // t7 = 최종 블룸
         gfx.context->Draw(3, 0);
         
         hr = gfx.swapChain->Present(1, 0);
