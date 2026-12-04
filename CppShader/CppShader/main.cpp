@@ -388,6 +388,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool isRunning = true;
     const auto startTime = std::chrono::steady_clock::now();   // 회전 각도 계산용 시작 시각
     float prevTime = 0.0f; // 이전 프레임의 totalTime
+    float avgFrameMs = 0.0f;   // CPU 기준 평균 프레임 시간 (순간 fps보다 안정적)
     POINT lastMouse {};
     GetCursorPos(&lastMouse);
     
@@ -557,6 +558,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         // 프로그램 시작 후 흐른 시간(초)
         const float totalTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
         const float dt = totalTime - prevTime;          // 이번 프레임에 흐른 시간(초)
+        avgFrameMs = avgFrameMs * 0.95f + dt * 1000.0f * 0.05f;
         CameraMovement(camera, lastMouse, totalTime - prevTime);
         prevTime = totalTime;
         XMMATRIX world = XMMatrixRotationY(totalTime);
@@ -603,7 +605,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
         wchar_t title[256];
         float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
-        swprintf_s(title, L"fps %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms", 1.0f / dt,gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total);
+        swprintf_s(title, L"avg %.2fms | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms", avgFrameMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total);
         SetWindowTextW(window, title);
         
         // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
