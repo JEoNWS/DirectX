@@ -23,6 +23,14 @@ struct CBBlur
     XMFLOAT2 pad;
 };
 
+struct CBFxaa
+{
+    XMFLOAT2 rcpFrame;   // 한 픽셀 크기 (1/1280, 1/720)
+    float    enabled;    // 1 = FXAA 켬, 0 = 끔 (비교용)
+    float    pad;
+};
+static_assert(sizeof(CBFxaa) == 16);
+
 HRESULT CreateRenderTexture(Graphics& gfx, UINT w, UINT h, DXGI_FORMAT fmt, RenderTexture& out);
 
 class HdrPass
@@ -44,4 +52,26 @@ public:
     ComPtr<ID3D11Buffer> cbBlur;
 
     HRESULT InitBloom(Graphics& gfx, UINT w, UINT h);   // w,h = 원본 크기(1280,720)를 받아서 안에서 절반으로
+};
+
+class FxaaPass
+{
+public:
+    RenderTexture ldr;              // 톤 매핑 결과를 담는 중간 텍스처
+    ShaderSet fxaa;
+    ComPtr<ID3D11Buffer> cbFxaa;    // b4
+
+    HRESULT InitFxaa(Graphics& gfx, UINT w, UINT h);
+};
+
+class MsaaPass
+{
+public:
+    ComPtr<ID3D11Texture2D>        tex;       // 4x 색 (HDR 포맷)
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11Texture2D>        depthTex;  // 4x 깊이
+    ComPtr<ID3D11DepthStencilView> dsv;
+    UINT sampleCount = 4;
+
+    HRESULT InitMsaa(Graphics& gfx, UINT w, UINT h);
 };

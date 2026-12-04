@@ -32,7 +32,7 @@ float4 PSMain(VSOut i) : SV_Target
     // Load = 샘플러 없이 그 칸을 그대로 읽기 (화면과 1:1이라 보간 필요 없음)
     float3 hdr = gHdr.Load(int3(i.pos.xy, 0)).rgb;
     float3 bloom = gBloom.Sample(gLinear, i.uv).rgb * bloomStrength;
-    float3 c = (hdr + bloom) * exposure;
+    float3 c = (hdr + bloom) * exposure; 
     if (mode == 1)
         c = c / (1 + c);
     else if (mode == 2)

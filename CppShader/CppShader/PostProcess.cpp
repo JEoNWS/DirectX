@@ -87,3 +87,76 @@ HRESULT BloomPass::InitBloom(Graphics& gfx, UINT w, UINT h)
     
     return S_OK;   
 }
+
+HRESULT FxaaPass::InitFxaa(Graphics& gfx, UINT w, UINT h)
+{
+    HRESULT hr = CreateRenderTexture(gfx, w, h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ldr);
+    if (FAILED(hr)) 
+        return hr;
+    
+    hr = CreateShaderSet(gfx.device.Get(), L"fxaa.hlsl", fxaa, nullptr);
+    if (FAILED(hr)) 
+        return hr;
+    
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(CBFxaa);
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = gfx.device->CreateBuffer(&cbDesc, nullptr, cbFxaa.GetAddressOf());
+    if (FAILED(hr)) 
+        return hr;
+    
+    return S_OK;
+}
+
+HRESULT MsaaPass::InitMsaa(Graphics& gfx, UINT w, UINT h)
+{
+    UINT quality = 0;
+    HRESULT hr = gfx.device->CheckMultisampleQualityLevels(DXGI_FORMAT_R16G16B16A16_FLOAT, sampleCount, &quality);
+    if (FAILED(hr) || quality == 0)
+        return E_FAIL;   // 이 포맷으로 4x 불가
+    hr = gfx.device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, sampleCount, &quality);
+    if (FAILED(hr) || quality == 0)
+        return E_FAIL;
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    texDesc.Width = w;
+    texDesc.Height = h;
+    texDesc.MipLevels = 1;
+    texDesc.ArraySize = 1;
+    texDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    texDesc.SampleDesc.Count = sampleCount;
+    texDesc.SampleDesc.Quality = 0;
+    texDesc.Usage = D3D11_USAGE_DEFAULT;
+    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    texDesc.CPUAccessFlags = 0;
+    
+    hr = gfx.device->CreateTexture2D(&texDesc, nullptr, tex.GetAddressOf());
+    if (FAILED(hr)) 
+        return hr;
+    
+    hr = gfx.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr)) 
+        return hr;
+    
+    D3D11_TEXTURE2D_DESC depthDesc {};
+    depthDesc.Width = w;
+    depthDesc.Height = h;
+    depthDesc.MipLevels = 1;
+    depthDesc.ArraySize = 1;
+    depthDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    depthDesc.SampleDesc.Count = sampleCount;
+    depthDesc.Usage = D3D11_USAGE_DEFAULT;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    
+    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, depthTex.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    hr = gfx.device->CreateDepthStencilView(depthTex.Get(), nullptr, dsv.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    return S_OK;  
+}

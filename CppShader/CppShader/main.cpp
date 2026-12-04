@@ -9,6 +9,7 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "PostProcess.h"
+#include "GpuProfiler.h"
 #include "stb_image.h"
 
 #pragma comment(lib, "d3d11.lib")
@@ -161,6 +162,12 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
     ComPtr<ID3D11InfoQueue> infoQueue;   // 디버그 메시지 대기열 인터페이스
     if (SUCCEEDED(gfx.device.As(&infoQueue)))            // d3dDebug처럼 device에서 받아오는 거라 새 객체 생성이 아님
     {
+        D3D11_MESSAGE_ID hide[] = { D3D11_MESSAGE_ID_QUERY_BEGIN_ABANDONING_PREVIOUS_RESULTS, D3D11_MESSAGE_ID_QUERY_END_ABANDONING_PREVIOUS_RESULTS };
+        D3D11_INFO_QUEUE_FILTER filter{};
+        filter.DenyList.NumIDs  = _countof(hide);
+        filter.DenyList.pIDList = hide;
+        infoQueue->AddStorageFilterEntries(&filter);   // 이 ID만 무시, 나머지 WARNING은 계속 멈춤
+
         infoQueue->SetBreakOnSeverity(D3D11_MESSAGE_SEVERITY_ERROR, TRUE);    // ERROR가 나면 디버거 정지
         infoQueue->SetBreakOnSeverity(D3D11_MESSAGE_SEVERITY_WARNING, TRUE);  // WARNING이 나면 디버거 정지
     }
@@ -186,7 +193,7 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
+    desc.BufferCount = 3;
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -453,6 +460,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
     
+    FxaaPass fxaa;
+    hr = fxaa.InitFxaa(gfx, 1280, 720);
+    if (FAILED(hr))
+        return hr;
+    
+    MsaaPass msaa;
+    hr = msaa.InitMsaa(gfx, 1280, 720);
+    if (FAILED(hr))
+        return hr;
+    
+    GpuProfiler gpuProfiler;
+    hr = gpuProfiler.Init(gfx.device.Get());
+    if (FAILED(hr))
+        return hr;
+    
     while (isRunning)
     {
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
@@ -482,6 +504,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         viewport.TopLeftY = 0.0f;
         viewport.MinDepth = 0.0f;     // 깊이 범위: 셰이더의 깊이 0~1을 깊이 버퍼에 0~1 그대로 기록 (가까울수록 0, 멀수록 1)
         viewport.MaxDepth = 1.0f;
+
+        gpuProfiler.BeginFrame(gfx.context.Get());
+        gpuProfiler.Mark(gfx.context.Get(), 0);
         
         // [그림자 패스 맨 앞] — OMSetRenderTargets(0, nullptr, shadowDSV)보다 먼저
         ID3D11ShaderResourceView* nullSRV = nullptr;
@@ -500,8 +525,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         drawScene(lightVP);
 
-        ID3D11RenderTargetView* targets[] = { hdr.rt.rtv.Get() };
-        gfx.context->OMSetRenderTargets(1, targets, gfx.dsv.Get());
+        gpuProfiler.Mark(gfx.context.Get(), 1);   // 그림자 패스 끝
+
+        const bool msaaOn = !(GetAsyncKeyState('M') & 0x8000);   // M 누르는 동안 MSAA 끔
+
+        if (msaaOn)
+        {
+            gfx.context->OMSetRenderTargets(1, msaa.rtv.GetAddressOf(), msaa.dsv.Get());
+        }
+        else
+        {
+            ID3D11RenderTargetView* targets[] = { hdr.rt.rtv.Get() };
+            gfx.context->OMSetRenderTargets(1, targets, gfx.dsv.Get());
+        }
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         gfx.context->PSSetShaderResources(6, 1, shadowMap.shadowSRV.GetAddressOf());   // t6 = 그림자 맵
         
@@ -530,8 +566,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
         UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
 
-        gfx.context->ClearRenderTargetView(hdr.rt.rtv.Get(), background);
-        gfx.context->ClearDepthStencilView(gfx.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        if (msaaOn)
+        {
+            gfx.context->ClearRenderTargetView(msaa.rtv.Get(), background);
+            gfx.context->ClearDepthStencilView(msaa.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        }
+        else
+        {
+            gfx.context->ClearRenderTargetView(hdr.rt.rtv.Get(), background);
+            gfx.context->ClearDepthStencilView(gfx.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        }
         
         if (GetAsyncKeyState('E')    & 0x8000) cbPost.exposure  += 0.5f * dt;
         if (GetAsyncKeyState('Q')    & 0x8000) cbPost.exposure  -= 0.5f * dt;
@@ -557,11 +601,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         UpdateCB<CBMaterial>(gfx.context.Get(), cbMaterial.Get(), mat);
         
         // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
-        wchar_t title[128];
-        swprintf_s(title, L"%s  metallic=%.2f  roughness=%.2f  exposure=%.2f", usePbr ? L"PBR" : L"Phong", mat.metallic, mat.roughness, cbPost.exposure);
+        wchar_t title[256];
+        float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
+        swprintf_s(title, L"fps %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms", 1.0f / dt,gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total);
         SetWindowTextW(window, title);
-        
-        LogPipelineState(gfx.context.Get());
         
         // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
         if (GetAsyncKeyState('1') & 0x8000) usePbr = false;
@@ -591,7 +634,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             gfx.context->IASetIndexBuffer(curMesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
             gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
         }
+        
+        gpuProfiler.Mark(gfx.context.Get(), 2);
+        
+        if (msaaOn)
+            gfx.context->ResolveSubresource(hdr.rt.tex.Get(), 0, msaa.tex.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
+        gpuProfiler.Mark(gfx.context.Get(), 3);
+        
         // ── bright pass ──
         gfx.context->PSSetShaderResources(7, 1, &nullSRV);    // t7 해제
         gfx.context->OMSetRenderTargets(1, bloom.a.rtv.GetAddressOf(), nullptr);
@@ -624,20 +674,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->OMSetRenderTargets(1, bloom.a.rtv.GetAddressOf(), nullptr);
         gfx.context->PSSetShaderResources(7, 1, bloom.b.srv.GetAddressOf());
         gfx.context->Draw(3, 0);
+
+        gpuProfiler.Mark(gfx.context.Get(), 4);
         
         // ── 톤 매핑 ──
         viewport.Width = hdr.rt.width;
         viewport.Height = hdr.rt.height;
         gfx.context->RSSetViewports(1, &viewport);
         gfx.context->PSSetConstantBuffers(2, 1, hdr.cbPost.GetAddressOf());
-        gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), nullptr);
+        gfx.context->PSSetShaderResources(8, 1, &nullSRV);
+        gfx.context->OMSetRenderTargets(1, fxaa.ldr.rtv.GetAddressOf(), nullptr);
         gfx.context->VSSetShader(hdr.tonemap.vs.Get(), nullptr, 0);
         gfx.context->PSSetShader(hdr.tonemap.ps.Get(), nullptr, 0);
         gfx.context->PSSetShaderResources(6, 1, hdr.rt.srv.GetAddressOf());
         gfx.context->PSSetShaderResources(7, 1, bloom.a.srv.GetAddressOf());   // t7 = 최종 블룸
         gfx.context->Draw(3, 0);
         
-        hr = gfx.swapChain->Present(1, 0);
+        gpuProfiler.Mark(gfx.context.Get(), 5);
+        
+        CBFxaa cbFxaa;
+        cbFxaa.rcpFrame = { 1.0f / fxaa.ldr.width, 1.0f / fxaa.ldr.height };
+        cbFxaa.enabled = 1;
+        cbFxaa.enabled = (GetAsyncKeyState('F') & 0x8000) ? 0 : 1;
+        UpdateCB(gfx.context.Get(), fxaa.cbFxaa.Get(), cbFxaa);
+        gfx.context->PSSetConstantBuffers(4, 1, fxaa.cbFxaa.GetAddressOf());
+        
+        gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), nullptr);
+        gfx.context->VSSetShader(fxaa.fxaa.vs.Get(), nullptr, 0);
+        gfx.context->PSSetShader(fxaa.fxaa.ps.Get(), nullptr, 0);
+        gfx.context->PSSetShaderResources(8, 1, fxaa.ldr.srv.GetAddressOf());
+        gfx.context->Draw(3, 0);
+        
+        gpuProfiler.Mark(gfx.context.Get(), 6);   // fxaa 끝
+        gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
+
+        hr = gfx.swapChain->Present(0, 0);
         if (FAILED(hr))
         {
             MessageBoxW(window, L"화면 표시 실패", L"오류", MB_OK);
