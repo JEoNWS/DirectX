@@ -389,6 +389,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     const auto startTime = std::chrono::steady_clock::now();   // 회전 각도 계산용 시작 시각
     float prevTime = 0.0f; // 이전 프레임의 totalTime
     float avgFrameMs = 0.0f;   // CPU 기준 평균 프레임 시간 (순간 fps보다 안정적)
+    float avgCpuMs = 0.0f;
+    float avgPresentMs = 0.0f;
     POINT lastMouse {};
     GetCursorPos(&lastMouse);
     
@@ -506,6 +508,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         viewport.MinDepth = 0.0f;     // 깊이 범위: 셰이더의 깊이 0~1을 깊이 버퍼에 0~1 그대로 기록 (가까울수록 0, 멀수록 1)
         viewport.MaxDepth = 1.0f;
 
+        auto tCpuStart = std::chrono::high_resolution_clock::now();
         gpuProfiler.BeginFrame(gfx.context.Get());
         gpuProfiler.Mark(gfx.context.Get(), 0);
         
@@ -605,7 +608,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
         wchar_t title[256];
         float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
-        swprintf_s(title, L"avg %.2fms | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms", avgFrameMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total);
+        swprintf_s(title, L"avg %.2fms cpu %.2f present %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms", avgFrameMs, avgCpuMs, avgPresentMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total);
         SetWindowTextW(window, title);
         
         // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
@@ -710,7 +713,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gpuProfiler.Mark(gfx.context.Get(), 6);   // fxaa 끝
         gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
 
+        auto tPresentStart = std::chrono::steady_clock::now();
         hr = gfx.swapChain->Present(0, 0);
+        auto tPresentEnd = std::chrono::steady_clock::now();
+        float cpuMs = std::chrono::duration<float, std::milli>(tPresentStart - tCpuStart).count();
+        float ms = std::chrono::duration<float, std::milli>(tPresentEnd - tPresentStart).count();
+        avgCpuMs = avgCpuMs * 0.95f + cpuMs * 0.05f;
+        avgPresentMs = avgPresentMs * 0.95f + ms * 0.05f;
+        
         if (FAILED(hr))
         {
             MessageBoxW(window, L"화면 표시 실패", L"오류", MB_OK);
