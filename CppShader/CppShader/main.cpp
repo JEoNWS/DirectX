@@ -31,6 +31,15 @@ struct CBMaterial
     float useNormalMap;   // 1이면 노멀맵 사용, 0이면 메시 법선 그대로
 };  // 상수 버퍼는 16바이트 단위
 
+// 구 하나당 데이터. HLSL의 StructuredBuffer 구조체와 바이트 배치가 같아야 함
+struct InstanceData
+{
+    XMFLOAT4X4 world;      // 64바이트
+    float      metallic;   // 4
+    float      roughness;  // 4
+    float      pad[2];     // 8 → 합계 80
+};
+
 struct Camera
 {
     XMFLOAT3 position = { 1.0f, 0.0f, -3.0f };
@@ -304,6 +313,20 @@ void UpdateCB(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, const T& data)   // �
     ctx->Unmap(buf, 0);
 }
 
+// viewProj → 절두체 평면 6개 (DirectXMath는 행벡터라 '열'을 조합)
+void ExtractFrustumPlanes(const XMMATRIX& viewProj, XMVECTOR planes[6])
+{
+    XMMATRIX t = XMMatrixTranspose(viewProj);   // 열을 행으로 꺼내 쓰기 쉽게
+    planes[0] = t.r[3] + t.r[0];   // 왼
+    planes[1] = t.r[3] - t.r[0];   // 오
+    planes[2] = t.r[3] + t.r[1];   // 아래
+    planes[3] = t.r[3] - t.r[1];   // 위
+    planes[4] = t.r[2];            // 앞(near): D3D는 z가 0~w라서 이 한 줄
+    planes[5] = t.r[3] - t.r[2];   // 뒤(far)
+    for (int i = 0; i < 6; ++i)
+        planes[i] = XMPlaneNormalize(planes[i]);   // 법선 길이 1 → dot 값이 실제 거리
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     HWND window = nullptr;
@@ -340,6 +363,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     ForwardPass forward;
     hr = forward.InitForward(gfx);
     if (FAILED(hr)) return 1;
+    
+    ShaderSet pbrInst;
+    hr = CreateShaderSet(gfx.device.Get(), L"pbr_inst.hlsl", pbrInst);
+    if (FAILED(hr)) return 1;
+    ShaderSet shadowInst;
+    hr = CreateShaderSet(gfx.device.Get(), L"shadow_inst.hlsl", shadowInst);
+    if (FAILED(hr)) return 1;
 
     Material material;
     hr = material.InitMaterial(gfx, "texture.png", "normal.png");
@@ -365,6 +395,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
     ComPtr<ID3D11Buffer> cbMaterial;                 // 재질 값을 담는 GPU 버퍼
     CBMaterial mat{ 0.0f, 0.5f, 1.0f, 1.0f};            // 초기 재질 (비금속, 중간 거칠기)
+    
+    const UINT kMaxInstances = 1600;               // 6키 장면의 최대 구 개수
+    ComPtr<ID3D11Buffer> instanceBuffer;           // 인스턴스 데이터 배열을 담는 GPU 버퍼
+
+    D3D11_BUFFER_DESC instDesc{};
+    instDesc.ByteWidth           = sizeof(InstanceData) * kMaxInstances;
+    instDesc.Usage               = D3D11_USAGE_DYNAMIC;               // 매 프레임 CPU가 덮어씀
+    instDesc.BindFlags           = D3D11_BIND_SHADER_RESOURCE;        // 상수 버퍼가 아니라 SRV로 읽음
+    instDesc.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
+    instDesc.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;  // "구조체 배열 버퍼"라는 표시
+    instDesc.StructureByteStride = sizeof(InstanceData);              // 원소 하나 크기 (80)
+
+    hr = gfx.device->CreateBuffer(&instDesc, nullptr, instanceBuffer.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    ComPtr<ID3D11ShaderResourceView> instanceSRV;
+    D3D11_SHADER_RESOURCE_VIEW_DESC instanceSRVDesc{};
+    instanceSRVDesc.Format = DXGI_FORMAT_UNKNOWN;
+    instanceSRVDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    instanceSRVDesc.Buffer.FirstElement = 0;
+    instanceSRVDesc.Buffer.NumElements = kMaxInstances;
+    
+    hr = gfx.device->CreateShaderResourceView(instanceBuffer.Get(), &instanceSRVDesc, instanceSRV.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
     
     D3D11_BUFFER_DESC matDesc{};
     matDesc.ByteWidth = sizeof(CBMaterial);
@@ -397,6 +453,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool usePbr = false;                                  // 루프 밖: 지금 어느 쪽을 쓰는지 기억
     bool useSphere = false;
     bool useGrid = false;
+    bool useStress = false;
+    int drawCalls = 0;
+    bool useCulling = false;
+    bool useInstancing = false;
     const Mesh* curMesh = &cube;                          // 복사 대신 가리키기만 함
     
     ShadowPass shadowMap;
@@ -406,34 +466,137 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     
     const XMMATRIX lightVP = CalcLightTransform();   // 광원 View*Proj
     
-    // 새 변수: drawScene — "무엇을 그릴지"만 담은 람다. 패스 상태(RTV/DSV/뷰포트/셰이더)는 바깥에서 정함
-    auto drawScene = [&](const XMMATRIX& viewProj)
+    // drawScene — "무엇을 그릴지"만 담은 람다. 패스 상태(RTV/DSV/뷰포트/셰이더)는 바깥에서 정함
+    auto drawScene = [&](const XMMATRIX& viewProj, const bool& isCullingOn, const bool& useInstancing, const ShaderSet& normalSet, const ShaderSet& instSet, bool isShadow)
     {
+        XMVECTOR plane[6];
+        ExtractFrustumPlanes(viewProj, plane);
         UINT stride = sizeof(Vertex), offset = 0;
 
-        // 1) 구 격자 (기존 코드에서 카메라 행렬 자리만 viewProj로)
+        int N = 5;
+        float spacing = 1.2f;
+        if (useStress)
+        {
+            N = 40;
+            spacing = 1.25f;
+        }
+        const float mid = (N - 1) * 0.5f;
+        
+        // 구 격자 (기존 코드에서 카메라 행렬 자리만 viewProj로)
         gfx.context->IASetVertexBuffers(0, 1, sphere.vb.GetAddressOf(), &stride, &offset);
         gfx.context->IASetIndexBuffer(sphere.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        
+        if (useInstancing)
+        {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(gfx.context->Map(instanceBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+                return;
+            InstanceData* inst = static_cast<InstanceData*>(mapped.pData);   // 버퍼 첫 칸을 가리키는 포인터
+            UINT count = 0;                                                   // 이번 패스에 담은 구 개수
 
-        const int N = 5;
-        const float spacing = 1.2f;
-        const float mid = (N - 1) * 0.5f;
-        for (int row = 0; row < N; ++row)
-            for (int col = 0; col < N; ++col)
+            for (int row = 0; row < N; ++row)
+                for (int col = 0; col < N; ++col)
+                {
+                    // (기존과 같음) pos 계산 → 컬링 검사 → 탈락이면 continue
+                    CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
+                                  mat.useAlbedoTex, mat.useNormalMap };
+
+                    float x = (col - mid) * spacing;
+                    float y = (mid - row) * spacing;
+                    XMFLOAT3 pos = useStress ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
+
+                    if (isCullingOn)
+                    {
+                        bool isCulled = false;
+                        float radius = 0.5f;
+                        XMVECTOR center = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
+                        for (auto xmvector : plane)
+                        {
+                            XMVECTOR dot = XMPlaneDotCoord(xmvector, center);
+                            if (XMVectorGetX(dot) < -radius)
+                            {
+                                isCulled = true;
+                                break;   
+                            }
+                        }
+                        if (isCulled)
+                            continue;
+                    }
+
+                    // inst[count]에 world·metallic·roughness 쓰고 count 증가
+                    XMMATRIX w = XMMatrixTranslation(pos.x, pos.y, pos.z);
+                    XMStoreFloat4x4(&inst[count].world, w);
+                    inst[count].metallic = m.metallic;
+                    inst[count].roughness = m.roughness;
+                    count++;
+                }
+            gfx.context->Unmap(instanceBuffer.Get(), 0);
+
+            // 상수 버퍼: 인스턴싱 경로에서는 wvp 칸에 viewProj만 넣음 (world는 셰이더가 버퍼에서 읽어 곱함)
+            CBTransform t{};
+            XMStoreFloat4x4(&t.wvp, viewProj);
+            t.cameraPos = camera.position;
+            XMStoreFloat4x4(&t.lightViewProj, lightVP);
+            UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
+
+            if (count > 0)
             {
-                CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
-                              mat.useAlbedoTex, mat.useNormalMap };
-                XMMATRIX w = XMMatrixTranslation((col - mid) * spacing, (mid - row) * spacing, 0.0f);
+                gfx.context->VSSetShader(instSet.vs.Get(), nullptr, 0);
+                gfx.context->PSSetShader(isShadow ? nullptr : instSet.ps.Get(), nullptr, 0);
+                gfx.context->VSSetShaderResources(9, 1, instanceSRV.GetAddressOf());    // VS t9 = 인스턴스 버퍼
 
-                CBTransform t;
-                XMStoreFloat4x4(&t.wvp, w * viewProj);     // ← 바뀐 곳: 카메라 View*Proj 대신 인자
-                XMStoreFloat4x4(&t.world, w);
-                t.cameraPos = camera.position;
-                XMStoreFloat4x4(&t.lightViewProj, lightVP);
-                UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
-                UpdateCB(gfx.context.Get(), cbMaterial.Get(), m);
-                gfx.context->DrawIndexed(sphere.indexCount, 0, 0);
+                gfx.context->DrawIndexedInstanced(sphere.indexCount, count, 0, 0, 0);
+                ++drawCalls; 
+                
+                // 되돌리기: 아래 바닥은 기존 셰이더로 그려야 함
+                gfx.context->VSSetShader(normalSet.vs.Get(), nullptr, 0);
+                gfx.context->PSSetShader(isShadow ? nullptr : normalSet.ps.Get(), nullptr, 0);
             }
+        }
+        else
+        {
+            // 기존 구 루프 그대로            
+            for (int row = 0; row < N; ++row)
+                for (int col = 0; col < N; ++col)
+                {
+                    CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
+                                  mat.useAlbedoTex, mat.useNormalMap };
+
+                    float x = (col - mid) * spacing;
+                    float y = (mid - row) * spacing;
+                    XMFLOAT3 pos = useStress ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
+
+                    if (isCullingOn)
+                    {
+                        bool isCulled = false;
+                        float radius = 0.5f;
+                        XMVECTOR center = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
+                        for (auto xmvector : plane)
+                        {
+                            XMVECTOR dot = XMPlaneDotCoord(xmvector, center);
+                            if (XMVectorGetX(dot) < -radius)
+                            {
+                                isCulled = true;
+                                break;   
+                            }
+                        }
+                        if (isCulled)
+                            continue;
+                    }
+                    
+                    XMMATRIX w = XMMatrixTranslation(pos.x, pos.y, pos.z);
+                    
+                    CBTransform t;
+                    XMStoreFloat4x4(&t.wvp, w * viewProj);     // ← 바뀐 곳: 카메라 View*Proj 대신 인자
+                    XMStoreFloat4x4(&t.world, w);
+                    t.cameraPos = camera.position;
+                    XMStoreFloat4x4(&t.lightViewProj, lightVP);
+                    UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
+                    UpdateCB(gfx.context.Get(), cbMaterial.Get(), m);
+                    gfx.context->DrawIndexed(sphere.indexCount, 0, 0);
+                    ++drawCalls;
+                }
+        }
 
         // 2) 바닥 (새로 추가)
         gfx.context->IASetVertexBuffers(0, 1, cube.vb.GetAddressOf(), &stride, &offset);
@@ -449,6 +612,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         UpdateCB(gfx.context.Get(), cbTransform.Get(), ft);
         UpdateCB(gfx.context.Get(), cbMaterial.Get(), floorMat);
         gfx.context->DrawIndexed(cube.indexCount, 0, 0);
+        ++drawCalls;
     };
     
     HdrPass hdr;
@@ -501,6 +665,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             WaitMessage();
             continue;
         }
+        drawCalls = 0.0f;
         
         D3D11_VIEWPORT viewport{};
         viewport.TopLeftX = 0.0f;
@@ -527,7 +692,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->RSSetState(shadowMap.shadowRS.Get());
         gfx.context->PSSetShader(nullptr, nullptr, 0);
         
-        drawScene(lightVP);
+        drawScene(lightVP, useCulling, useInstancing, shadowMap.shadowShaders, shadowInst, true);
 
         gpuProfiler.Mark(gfx.context.Get(), 1);   // 그림자 패스 끝
 
@@ -595,6 +760,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         cbPost.mode = useMode;
         cbPost.bloomStrength = (GetAsyncKeyState('B') & 0x8000) ? 0.0f : 1.0f;   // B 누르는 동안 블룸 끔
         UpdateCB(gfx.context.Get(), hdr.cbPost.Get(), cbPost);
+        useCulling = !(GetAsyncKeyState('C') & 0x8000);
+        useInstancing = !(GetAsyncKeyState('I') & 0x8000);
         
         // 재질 조절 (↑↓ = metallic, ←→ = roughness)
         if (GetAsyncKeyState(VK_UP)    & 0x8000) mat.metallic  += 0.5f * dt;
@@ -605,18 +772,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         mat.roughness = max(0, min(1, mat.roughness));
         UpdateCB<CBMaterial>(gfx.context.Get(), cbMaterial.Get(), mat);
         
-        // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
-        wchar_t title[256];
-        float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
-        swprintf_s(title, L"avg %.2fms cpu %.2f present %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms", avgFrameMs, avgCpuMs, avgPresentMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total);
-        SetWindowTextW(window, title);
-        
         // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
         if (GetAsyncKeyState('1') & 0x8000) usePbr = false;
         if (GetAsyncKeyState('2') & 0x8000) usePbr = true;
         if (GetAsyncKeyState('3') & 0x8000) { useGrid = false; useSphere = false; }
         if (GetAsyncKeyState('4') & 0x8000) { useGrid = false; useSphere = true;  }
-        if (GetAsyncKeyState('5') & 0x8000) { useGrid = true; }
+        if (GetAsyncKeyState('5') & 0x8000) { useGrid = true; useStress = false; }
+        if (GetAsyncKeyState('6') & 0x8000) { useGrid = true; useStress = true;  }
         
         const float useTex = (GetAsyncKeyState('T') & 0x8000) ? 0.0f : 1.0f;   // T를 누르고 있는 동안 알베도 텍스처 끔
         const float useNrm = (GetAsyncKeyState('N') & 0x8000) ? 0.0f : 1.0f;   // N을 누르고 있는 동안 노멀맵 끔
@@ -630,7 +792,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         UINT stride = sizeof(Vertex), offset = 0;                 // 루프 안에서 새로 선언 (SetUpTriangle의 것과 별개 변수)
         if (useGrid)
         {
-            drawScene(camera.View() * camera.Projection());
+            drawScene(camera.View() * camera.Projection(), useCulling, useInstancing, cur, pbrInst, false);
         }
         else
         {
@@ -638,6 +800,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             gfx.context->IASetVertexBuffers(0, 1, curMesh->vb.GetAddressOf(), &stride, &offset);
             gfx.context->IASetIndexBuffer(curMesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
             gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
+            ++drawCalls;
         }
         
         gpuProfiler.Mark(gfx.context.Get(), 2);
@@ -713,6 +876,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gpuProfiler.Mark(gfx.context.Get(), 6);   // fxaa 끝
         gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
 
+        // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
+        wchar_t title[256];
+        float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
+        swprintf_s(title, L"avg %.2fms cpu %.2f present %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms | drawCalls %d", 
+            avgFrameMs, avgCpuMs, avgPresentMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total, drawCalls);
+        SetWindowTextW(window, title);
+        
         auto tPresentStart = std::chrono::steady_clock::now();
         hr = gfx.swapChain->Present(0, 0);
         auto tPresentEnd = std::chrono::steady_clock::now();
