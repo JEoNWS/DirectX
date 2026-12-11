@@ -13,11 +13,18 @@ struct InstanceData                 // C++ InstanceData와 같은 배치 (80바�
     float  roughness;
     float2 pad;
 };
+
+cbuffer InstanceCB : register(b5)
+{
+    uint instanceOffset;
+    uint3 padI;
+};
+
 StructuredBuffer<InstanceData> gInstances : register(t9);   // C++ VSSetShaderResources(9, ...)
 
 float4 VSMain(float3 pos : POSITION, uint instanceID : SV_InstanceID) : SV_Position
 {
-    float4 worldPos = mul(float4(pos, 1.0f), gInstances[instanceID].world);
+    float4 worldPos = mul(float4(pos, 1.0f), gInstances[instanceID + instanceOffset].world);
     return mul(worldPos, wvp);      // 월드 → 광원 클립
 }
 

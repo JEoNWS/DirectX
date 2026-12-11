@@ -22,6 +22,12 @@ cbuffer CBMaterial : register(b1)
     float useNormalMap;
 };
 
+cbuffer CBInstance : register(b5)
+{
+    uint instanceOffset;
+    uint3 padI;
+}
+
 struct InstanceData                 // C++ InstanceData와 같은 배치 (80바이트)
 {
     row_major float4x4 world;       // ★ row_major 필수 (C++이 행 단위로 저장)
@@ -41,7 +47,7 @@ SamplerComparisonState gShadowCmp : register(s2);   // 일반 SamplerState와 �
 
 VSOutput VSMain(VSInput input, uint instanceId : SV_InstanceID)
 {
-    InstanceData inst = gInstances[instanceId];
+    InstanceData inst = gInstances[instanceId + instanceOffset];
     VSOutput output;
     output.worldPos = mul(float4(input.pos, 1.0f), inst.world).xyz;
     output.pos = mul(float4(output.worldPos, 1.0f), wvp);

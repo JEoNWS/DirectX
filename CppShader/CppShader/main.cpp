@@ -353,6 +353,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     hr = CreateMesh(gfx.device, sphereVert, sphereIdx, sphere);
     if (FAILED(hr)) return 1;
 
+    Mesh sphereLod1;
+    uint16_t stack1 = 8;
+    uint16_t slice1 = 16;
+    std::vector<Vertex> sphereLod1Vert;
+    std::vector<uint16_t> sphereLod1Idx;
+    GenerateSphere(sphereLod1Vert, sphereLod1Idx, stack1, slice1);
+    hr = CreateMesh(gfx.device, sphereLod1Vert, sphereLod1Idx, sphereLod1);
+    if (FAILED(hr)) return 1;
+    
+    Mesh sphereLod2;
+    uint16_t stack2 = 4;
+    uint16_t slice2 = 8;
+    std::vector<Vertex> sphereLod2Vert;
+    std::vector<uint16_t> sphereLod2Idx;
+    GenerateSphere(sphereLod2Vert, sphereLod2Idx, stack2, slice2);
+    hr = CreateMesh(gfx.device, sphereLod2Vert, sphereLod2Idx, sphereLod2);
+    if (FAILED(hr)) return 1;    
+    
+    const Mesh* lodMeshes[3] = { &sphere, &sphereLod1, &sphereLod2 };
+    
     Mesh cube;
     std::vector<Vertex> cubeVert;
     std::vector<uint16_t> cubeIdx;
@@ -396,6 +416,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     ComPtr<ID3D11Buffer> cbMaterial;                 // 재질 값을 담는 GPU 버퍼
     CBMaterial mat{ 0.0f, 0.5f, 1.0f, 1.0f};            // 초기 재질 (비금속, 중간 거칠기)
     
+    D3D11_BUFFER_DESC matDesc{};
+    matDesc.ByteWidth = sizeof(CBMaterial);
+    matDesc.Usage = D3D11_USAGE_DYNAMIC;
+    matDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    matDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    
+    D3D11_SUBRESOURCE_DATA matData{};
+    matData.pSysMem = &mat;
+    hr = gfx.device->CreateBuffer(&matDesc, &matData, cbMaterial.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
     const UINT kMaxInstances = 1600;               // 6키 장면의 최대 구 개수
     ComPtr<ID3D11Buffer> instanceBuffer;           // 인스턴스 데이터 배열을 담는 GPU 버퍼
 
@@ -422,15 +454,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
     
-    D3D11_BUFFER_DESC matDesc{};
-    matDesc.ByteWidth = sizeof(CBMaterial);
-    matDesc.Usage = D3D11_USAGE_DYNAMIC;
-    matDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    matDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    std::vector<InstanceData> lodLists[3];          // LOD별 인스턴스 목록 (CPU 메모리)
+    for (auto& list : lodLists) list.reserve(kMaxInstances);   // 미리 공간 확보 → 매 프레임 재할당 방지
     
-    D3D11_SUBRESOURCE_DATA matData{};
-    matData.pSysMem = &mat;
-    hr = gfx.device->CreateBuffer(&matDesc, &matData, cbMaterial.GetAddressOf());
+    struct CBInstance
+    {
+        UINT instanceOffset;
+        UINT pad[3];
+    };
+    CBInstance cbInst{};
+    ComPtr<ID3D11Buffer> cbInstance;
+    
+    D3D11_BUFFER_DESC cbInstanceDesc{};
+    cbInstanceDesc.ByteWidth = sizeof(CBInstance);
+    cbInstanceDesc.Usage = D3D11_USAGE_DYNAMIC;
+    cbInstanceDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbInstanceDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    
+    D3D11_SUBRESOURCE_DATA cbInstanceData{};
+    cbInstanceData.pSysMem = &cbInst;
+    hr = gfx.device->CreateBuffer(&cbInstanceDesc, &cbInstanceData, cbInstance.GetAddressOf());
     if (FAILED(hr))
         return hr;
     
@@ -455,8 +498,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool useGrid = false;
     bool useStress = false;
     int drawCalls = 0;
+    int triangles = 0;
     bool useCulling = false;
     bool useInstancing = false;
+    bool useLod = true;
     const Mesh* curMesh = &cube;                          // 복사 대신 가리키기만 함
     
     ShadowPass shadowMap;
@@ -488,12 +533,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         if (useInstancing)
         {
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(gfx.context->Map(instanceBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-                return;
-            InstanceData* inst = static_cast<InstanceData*>(mapped.pData);   // 버퍼 첫 칸을 가리키는 포인터
-            UINT count = 0;                                                   // 이번 패스에 담은 구 개수
-
+            for (auto& list : lodLists) list.clear();
             for (int row = 0; row < N; ++row)
                 for (int col = 0; col < N; ++col)
                 {
@@ -522,36 +562,70 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                         if (isCulled)
                             continue;
                     }
-
+                    
                     // inst[count]에 world·metallic·roughness 쓰고 count 증가
+                    InstanceData d{};
+                    d.metallic  = m.metallic;
+                    d.roughness = m.roughness;
                     XMMATRIX w = XMMatrixTranslation(pos.x, pos.y, pos.z);
-                    XMStoreFloat4x4(&inst[count].world, w);
-                    inst[count].metallic = m.metallic;
-                    inst[count].roughness = m.roughness;
-                    count++;
+                    XMStoreFloat4x4(&d.world, w);
+                    float dx = camera.position.x - pos.x, dy = camera.position.y - pos.y, dz = camera.position.z - pos.z;
+                    float dist = dx * dx + dy * dy + dz * dz;
+                    if (!useLod || dist < 8 * 8)        // LOD 끄면 무조건 LOD0
+                        lodLists[0].push_back(d);
+                    else if (dist < 16 * 16)
+                        lodLists[1].push_back(d);
+                    else
+                        lodLists[2].push_back(d);
                 }
-            gfx.context->Unmap(instanceBuffer.Get(), 0);
 
-            // 상수 버퍼: 인스턴싱 경로에서는 wvp 칸에 viewProj만 넣음 (world는 셰이더가 버퍼에서 읽어 곱함)
-            CBTransform t{};
-            XMStoreFloat4x4(&t.wvp, viewProj);
-            t.cameraPos = camera.position;
-            XMStoreFloat4x4(&t.lightViewProj, lightVP);
-            UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(gfx.context->Map(instanceBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+                return;
+            InstanceData* dst = static_cast<InstanceData*>(mapped.pData);
 
-            if (count > 0)
+            UINT offsets[3];        // LOD i가 버퍼에서 시작하는 칸 번호
+            UINT total = 0;         // 지금까지 복사한 개수
+            for (int i = 0; i < 3; ++i)
             {
-                gfx.context->VSSetShader(instSet.vs.Get(), nullptr, 0);
-                gfx.context->PSSetShader(isShadow ? nullptr : instSet.ps.Get(), nullptr, 0);
-                gfx.context->VSSetShaderResources(9, 1, instanceSRV.GetAddressOf());    // VS t9 = 인스턴스 버퍼
-
-                gfx.context->DrawIndexedInstanced(sphere.indexCount, count, 0, 0, 0);
-                ++drawCalls; 
-                
-                // 되돌리기: 아래 바닥은 기존 셰이더로 그려야 함
-                gfx.context->VSSetShader(normalSet.vs.Get(), nullptr, 0);
-                gfx.context->PSSetShader(isShadow ? nullptr : normalSet.ps.Get(), nullptr, 0);
+                offsets[i] = total;
+                memcpy(dst + total, lodLists[i].data(), lodLists[i].size() * sizeof(InstanceData));   // 쓰기만 함
+                total += (UINT)lodLists[i].size();
             }
+            gfx.context->Unmap(instanceBuffer.Get(), 0);
+            gfx.context->VSSetConstantBuffers(5, 1, cbInstance.GetAddressOf());
+            
+            gfx.context->VSSetShader(instSet.vs.Get(), nullptr, 0);
+            gfx.context->PSSetShader(isShadow ? nullptr : instSet.ps.Get(), nullptr, 0);
+            gfx.context->VSSetShaderResources(9, 1, instanceSRV.GetAddressOf());    // VS t9 = 인스턴스 버퍼
+            
+            for (int i = 0; i < 3; ++i)
+            {
+                UINT count = (UINT)lodLists[i].size();
+                if (count == 0) continue;
+                
+                gfx.context->IASetVertexBuffers(0, 1, lodMeshes[i]->vb.GetAddressOf(), &stride, &offset);
+                gfx.context->IASetIndexBuffer(lodMeshes[i]->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+                
+                CBTransform t{};
+                // 상수 버퍼: 인스턴싱 경로에서는 wvp 칸에 viewProj만 넣음 (world는 셰이더가 버퍼에서 읽어 곱함)
+                XMStoreFloat4x4(&t.wvp, viewProj);
+                t.cameraPos = camera.position;
+                XMStoreFloat4x4(&t.lightViewProj, lightVP);
+                UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
+                
+                cbInst.instanceOffset = offsets[i];                       // LOD i의 시작 칸
+                UpdateCB(gfx.context.Get(), cbInstance.Get(), cbInst);
+                
+                gfx.context->DrawIndexedInstanced(lodMeshes[i]->indexCount, count, 0, 0, 0);
+                
+                ++drawCalls;
+                triangles += lodMeshes[i]->indexCount / 3 * count;
+            }
+            
+            // 되돌리기: 아래 바닥은 기존 셰이더로 그려야 함
+            gfx.context->VSSetShader(normalSet.vs.Get(), nullptr, 0);
+            gfx.context->PSSetShader(isShadow ? nullptr : normalSet.ps.Get(), nullptr, 0);
         }
         else
         {
@@ -595,6 +669,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                     UpdateCB(gfx.context.Get(), cbMaterial.Get(), m);
                     gfx.context->DrawIndexed(sphere.indexCount, 0, 0);
                     ++drawCalls;
+                    triangles += sphere.indexCount / 3;
                 }
         }
 
@@ -613,6 +688,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         UpdateCB(gfx.context.Get(), cbMaterial.Get(), floorMat);
         gfx.context->DrawIndexed(cube.indexCount, 0, 0);
         ++drawCalls;
+        triangles += cube.indexCount / 3;
     };
     
     HdrPass hdr;
@@ -665,7 +741,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             WaitMessage();
             continue;
         }
-        drawCalls = 0.0f;
+        drawCalls = 0;
+        triangles = 0;
         
         D3D11_VIEWPORT viewport{};
         viewport.TopLeftX = 0.0f;
@@ -762,6 +839,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         UpdateCB(gfx.context.Get(), hdr.cbPost.Get(), cbPost);
         useCulling = !(GetAsyncKeyState('C') & 0x8000);
         useInstancing = !(GetAsyncKeyState('I') & 0x8000);
+        useLod = !(GetAsyncKeyState('L') & 0x8000);
+        useLod = !(GetAsyncKeyState('L') & 0x8000);
         
         // 재질 조절 (↑↓ = metallic, ←→ = roughness)
         if (GetAsyncKeyState(VK_UP)    & 0x8000) mat.metallic  += 0.5f * dt;
@@ -801,6 +880,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             gfx.context->IASetIndexBuffer(curMesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
             gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
             ++drawCalls;
+            triangles += curMesh->indexCount / 3;
         }
         
         gpuProfiler.Mark(gfx.context.Get(), 2);
@@ -877,10 +957,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
 
         // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
-        wchar_t title[256];
+        wchar_t title[320];
         float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
-        swprintf_s(title, L"avg %.2fms cpu %.2f present %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms | drawCalls %d", 
-            avgFrameMs, avgCpuMs, avgPresentMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total, drawCalls);
+        swprintf_s(title, L"avg %.2fms cpu %.2f present %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms | drawCalls %d tri %d",
+            avgFrameMs, avgCpuMs, avgPresentMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total, drawCalls, triangles);
         SetWindowTextW(window, title);
         
         auto tPresentStart = std::chrono::steady_clock::now();
