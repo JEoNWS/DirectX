@@ -17,31 +17,24 @@ HRESULT CreateRenderTexture(Graphics& gfx, UINT w, UINT h, DXGI_FORMAT fmt, Rend
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.CPUAccessFlags = 0;
     
-    HRESULT hr = gfx.device->CreateTexture2D(&desc, nullptr, out.tex.GetAddressOf());
+    HRESULT hr = gfx.device->CreateTexture2D(&desc, nullptr, out.tex.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
     
-    hr = gfx.device->CreateRenderTargetView(out.tex.Get(), nullptr, out.rtv.GetAddressOf());
+    hr = gfx.device->CreateRenderTargetView(out.tex.Get(), nullptr, out.rtv.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
 
-    hr = gfx.device->CreateShaderResourceView(out.tex.Get(), nullptr, out.srv.GetAddressOf());
+    hr = gfx.device->CreateShaderResourceView(out.tex.Get(), nullptr, out.srv.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
     
     return S_OK;
 }
 
-HRESULT HdrPass::InitHdr(Graphics& gfx, UINT w, UINT h)
+HRESULT HdrPass::InitHdr(Graphics& gfx)
 {
-    rt.width = w;
-    rt.height = h;
-    
-    HRESULT hr = CreateRenderTexture(gfx, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, rt);
-    if (FAILED(hr)) 
-        return hr;
-    
-    hr = CreateShaderSet(gfx.device.Get(), L"tonemap.hlsl", tonemap, nullptr);
+    HRESULT hr = CreateShaderSet(gfx.device.Get(), L"tonemap.hlsl", tonemap, nullptr);
     if (FAILED(hr)) 
         return hr;
     
@@ -57,18 +50,21 @@ HRESULT HdrPass::InitHdr(Graphics& gfx, UINT w, UINT h)
     return S_OK;   
 }
 
-HRESULT BloomPass::InitBloom(Graphics& gfx, UINT w, UINT h)
+HRESULT HdrPass::OnResize(Graphics& gfx, UINT w, UINT h)
 {
-    UINT hw = w / 2, hh = h / 2;
-    HRESULT hr = CreateRenderTexture(gfx, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, a);
+    rt.width = w;
+    rt.height = h;
+    
+    HRESULT hr = CreateRenderTexture(gfx, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, rt);
     if (FAILED(hr)) 
         return hr;
     
-    hr = CreateRenderTexture(gfx, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, b);
-    if (FAILED(hr)) 
-        return hr;
+    return S_OK;
+}
 
-    hr = CreateShaderSet(gfx.device.Get(), L"bright.hlsl", bright, nullptr);
+HRESULT BloomPass::InitBloom(Graphics& gfx)
+{
+    HRESULT hr = CreateShaderSet(gfx.device.Get(), L"bright.hlsl", bright, nullptr);
     if (FAILED(hr))
         return hr;
     
@@ -88,13 +84,23 @@ HRESULT BloomPass::InitBloom(Graphics& gfx, UINT w, UINT h)
     return S_OK;   
 }
 
-HRESULT FxaaPass::InitFxaa(Graphics& gfx, UINT w, UINT h)
+HRESULT BloomPass::OnResize(Graphics& gfx, UINT w, UINT h)
 {
-    HRESULT hr = CreateRenderTexture(gfx, w, h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ldr);
+    UINT hw = w / 2, hh = h / 2;
+    HRESULT hr = CreateRenderTexture(gfx, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, a);
     if (FAILED(hr)) 
         return hr;
     
-    hr = CreateShaderSet(gfx.device.Get(), L"fxaa.hlsl", fxaa, nullptr);
+    hr = CreateRenderTexture(gfx, hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, b);
+    if (FAILED(hr)) 
+        return hr;
+    
+    return S_OK;
+}
+
+HRESULT FxaaPass::InitFxaa(Graphics& gfx)
+{
+    HRESULT hr = CreateShaderSet(gfx.device.Get(), L"fxaa.hlsl", fxaa, nullptr);
     if (FAILED(hr)) 
         return hr;
     
@@ -110,7 +116,19 @@ HRESULT FxaaPass::InitFxaa(Graphics& gfx, UINT w, UINT h)
     return S_OK;
 }
 
-HRESULT MsaaPass::InitMsaa(Graphics& gfx, UINT w, UINT h)
+HRESULT FxaaPass::OnResize(Graphics& gfx, UINT w, UINT h)
+{
+    HRESULT hr = CreateRenderTexture(gfx, w, h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ldr);
+    if (FAILED(hr)) 
+        return hr;
+    
+    data.rcpFrame.x = 1.0f / w;
+    data.rcpFrame.y = 1.0f / h;
+    
+    return S_OK;
+}
+
+HRESULT MsaaPass::InitMsaa(Graphics& gfx)
 {
     UINT quality = 0;
     HRESULT hr = gfx.device->CheckMultisampleQualityLevels(DXGI_FORMAT_R16G16B16A16_FLOAT, sampleCount, &quality);
@@ -119,7 +137,12 @@ HRESULT MsaaPass::InitMsaa(Graphics& gfx, UINT w, UINT h)
     hr = gfx.device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, sampleCount, &quality);
     if (FAILED(hr) || quality == 0)
         return E_FAIL;
+    
+    return S_OK;  
+}
 
+HRESULT MsaaPass::OnResize(Graphics& gfx, UINT w, UINT h)
+{
     D3D11_TEXTURE2D_DESC texDesc{};
     texDesc.Width = w;
     texDesc.Height = h;
@@ -132,11 +155,11 @@ HRESULT MsaaPass::InitMsaa(Graphics& gfx, UINT w, UINT h)
     texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
     texDesc.CPUAccessFlags = 0;
     
-    hr = gfx.device->CreateTexture2D(&texDesc, nullptr, tex.GetAddressOf());
+    HRESULT hr = gfx.device->CreateTexture2D(&texDesc, nullptr, tex.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
     
-    hr = gfx.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf());
+    hr = gfx.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
     
@@ -150,13 +173,13 @@ HRESULT MsaaPass::InitMsaa(Graphics& gfx, UINT w, UINT h)
     depthDesc.Usage = D3D11_USAGE_DEFAULT;
     depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     
-    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, depthTex.GetAddressOf());
+    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, depthTex.ReleaseAndGetAddressOf());
     if (FAILED(hr))
         return hr;
     
-    hr = gfx.device->CreateDepthStencilView(depthTex.Get(), nullptr, dsv.GetAddressOf());
+    hr = gfx.device->CreateDepthStencilView(depthTex.Get(), nullptr, dsv.ReleaseAndGetAddressOf());
     if (FAILED(hr))
         return hr;
     
-    return S_OK;  
+    return S_OK;
 }

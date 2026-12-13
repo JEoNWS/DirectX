@@ -40,7 +40,8 @@ public:
     ComPtr<ID3D11Buffer> cbPost;
     ShaderSet tonemap;
     
-    HRESULT InitHdr(Graphics& gfx, UINT w, UINT h);
+    HRESULT InitHdr(Graphics& gfx);
+    HRESULT OnResize(Graphics& gfx, UINT w, UINT h);
 };
 
 class BloomPass
@@ -51,17 +52,20 @@ public:
     ShaderSet blur;
     ComPtr<ID3D11Buffer> cbBlur;
 
-    HRESULT InitBloom(Graphics& gfx, UINT w, UINT h);   // w,h = 원본 크기(1280,720)를 받아서 안에서 절반으로
+    HRESULT InitBloom(Graphics& gfx);   // w,h = 원본 크기(1280,720)를 받아서 안에서 절반으로
+    HRESULT OnResize(Graphics& gfx, UINT w, UINT h);
 };
 
 class FxaaPass
 {
 public:
+    CBFxaa data;
     RenderTexture ldr;              // 톤 매핑 결과를 담는 중간 텍스처
     ShaderSet fxaa;
     ComPtr<ID3D11Buffer> cbFxaa;    // b4
 
-    HRESULT InitFxaa(Graphics& gfx, UINT w, UINT h);
+    HRESULT InitFxaa(Graphics& gfx);
+    HRESULT OnResize(Graphics& gfx, UINT w, UINT h);
 };
 
 class MsaaPass
@@ -73,5 +77,6 @@ public:
     ComPtr<ID3D11DepthStencilView> dsv;
     UINT sampleCount = 4;
 
-    HRESULT InitMsaa(Graphics& gfx, UINT w, UINT h);
+    HRESULT InitMsaa(Graphics& gfx);
+    HRESULT OnResize(Graphics& gfx, UINT w, UINT h);
 };

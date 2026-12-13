@@ -84,9 +84,22 @@ void LogPipelineState(ID3D11DeviceContext* ctx)   // ctx: 이미 만든 컨텍�
     OutputDebugStringA(buf);
 }
 
+// main.cpp 맨 위, WindowProc 앞
+static UINT g_newW = 0, g_newH = 0;     // WM_SIZE로 받은 새 클라이언트 크기
+static bool g_resizePending = false;    // "다음 프레임 전에 크기 바꿔라" 표시
+
 // Windows calls this function when a message reaches our window.
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    // 창 크기 변경
+    if (message == WM_SIZE && wParam != SIZE_MINIMIZED && LOWORD(lParam) >= 2 && HIWORD(lParam) >= 2)
+    {
+        g_newW = LOWORD(lParam);
+        g_newH = HIWORD(lParam);
+        g_resizePending = true;
+        return 0;
+    }
+    
     if (message == WM_DESTROY)
     {
         PostQuitMessage(0);
@@ -127,6 +140,42 @@ HRESULT CreateMainWindow(HINSTANCE instance, int showCommand, HWND& window)
 
     ShowWindow(window, showCommand);
 
+    return S_OK;
+}
+
+HRESULT CreateBackBufferTargets(Graphics& gfx, UINT w, UINT h)
+{
+    ComPtr<ID3D11Texture2D> backBuffer;
+    HRESULT hr = gfx.swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
+    if (FAILED(hr))
+        return hr;
+    
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};                 // RTV를 어떤 포맷/차원으로 만들지 지정
+    rtvDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    
+    hr = gfx.device->CreateRenderTargetView(backBuffer.Get(), &rtvDesc, gfx.rtv.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    D3D11_TEXTURE2D_DESC depthDesc {};
+    depthDesc.Width = w;
+    depthDesc.Height = h;
+    depthDesc.MipLevels = 1;
+    depthDesc.ArraySize = 1;
+    depthDesc.Format = DXGI_FORMAT_D32_FLOAT;
+    depthDesc.SampleDesc.Count = 1;
+    depthDesc.Usage = D3D11_USAGE_DEFAULT;
+    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    
+    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, gfx.depthStencil.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    hr = gfx.device->CreateDepthStencilView(gfx.depthStencil.Get(), nullptr, gfx.dsv.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
     return S_OK;
 }
 
@@ -218,17 +267,8 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
         MessageBoxW(window, L"스왑 체인 생성 실패", L"오류", MB_OK);
         return hr;
     }
-
-    ComPtr<ID3D11Texture2D> backBuffer;
-    hr = gfx.swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
-    if (FAILED(hr))
-        return hr;
-
-    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};                 // RTV를 어떤 포맷/차원으로 만들지 지정
-    rtvDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     
-    hr = gfx.device->CreateRenderTargetView(backBuffer.Get(), &rtvDesc, gfx.rtv.GetAddressOf());
+    hr = CreateBackBufferTargets(gfx, 1280, 720);
     if (FAILED(hr))
         return hr;
     
@@ -242,23 +282,29 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
     if (FAILED(hr))
         return hr;
     
-    D3D11_TEXTURE2D_DESC depthDesc {};
-    depthDesc.Width = 1280;
-    depthDesc.Height = 720;
-    depthDesc.MipLevels = 1;
-    depthDesc.ArraySize = 1;
-    depthDesc.Format = DXGI_FORMAT_D32_FLOAT;
-    depthDesc.SampleDesc.Count = 1;
-    depthDesc.Usage = D3D11_USAGE_DEFAULT;
-    depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    
-    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, gfx.depthStencil.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    hr = gfx.device->CreateDepthStencilView(gfx.depthStencil.Get(), nullptr, gfx.dsv.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
+    return S_OK;
+}
 
+HRESULT ResizeBackBuffer(Graphics& gfx, UINT w, UINT h)
+{
+    // 1. 컨텍스트에 걸린 RTV/DSV
+    gfx.context->OMSetRenderTargets(0, nullptr, nullptr);
+    
+    // 2. gfx.rtv, gfx.dsv, gfx.depthStencil Reset
+    gfx.rtv.Reset();
+    gfx.dsv.Reset();
+    gfx.depthStencil.Reset();
+    
+    // 3. swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)
+    HRESULT hr = gfx.swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr))
+        return hr;
+    
+    // 4. CreateBackBufferTargets(gfx, w, h)
+    hr = CreateBackBufferTargets(gfx, w, h);
+    if (FAILED(hr))
+        return hr;
+    
     return S_OK;
 }
 
@@ -692,24 +738,40 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     };
     
     HdrPass hdr;
-    hr = hdr.InitHdr(gfx, 1280, 720);
+    hr = hdr.InitHdr(gfx);
+    if (FAILED(hr))
+        return hr;
+        
+    hr = hdr.OnResize(gfx, 1280, 720);
     if (FAILED(hr))
         return hr;
     
     CBPost cbPost {1.0f, 0.0f, 1.0f};
     
     BloomPass bloom;
-    hr = bloom.InitBloom(gfx, 1280, 720);
+    hr = bloom.InitBloom(gfx);
+    if (FAILED(hr))
+        return hr;
+        
+    hr = bloom.OnResize(gfx, 1280, 720);
     if (FAILED(hr))
         return hr;
     
     FxaaPass fxaa;
-    hr = fxaa.InitFxaa(gfx, 1280, 720);
+    hr = fxaa.InitFxaa(gfx);
+    if (FAILED(hr))
+        return hr;
+        
+    hr = fxaa.OnResize(gfx, 1280, 720);
     if (FAILED(hr))
         return hr;
     
     MsaaPass msaa;
-    hr = msaa.InitMsaa(gfx, 1280, 720);
+    hr = msaa.InitMsaa(gfx);
+    if (FAILED(hr))
+        return hr;
+        
+    hr = msaa.OnResize(gfx, 1280, 720);
     if (FAILED(hr))
         return hr;
     
@@ -718,9 +780,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
     
+    float screenW = 1280.0f;
+    float screenH = 720.0f;
+    
     while (isRunning)
     {
-        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))    // 큐에서 메시지 하나 꺼냄
         {
             if (message.message == WM_QUIT)
             {
@@ -728,8 +793,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 break;
             }
 
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            TranslateMessage(&message); // 키 입력 → 문자 메시지로 변환 (보조)
+            DispatchMessageW(&message); // 이 메시지의 창에 등록된 WindowProc을 호출
+        }
+        if (g_resizePending)
+        {
+            hr = ResizeBackBuffer(gfx, g_newW, g_newH);
+            if (FAILED(hr))
+                return hr;
+            hr = hdr.OnResize(gfx, g_newW, g_newH);
+            if (FAILED(hr))
+                return hr;
+            hr = bloom.OnResize(gfx, g_newW, g_newH);
+            if (FAILED(hr))
+                return hr;
+            hr = fxaa.OnResize(gfx, g_newW, g_newH);
+            if (FAILED(hr))
+                return hr;
+            hr = msaa.OnResize(gfx, g_newW, g_newH);
+            if (FAILED(hr))
+                return hr;
+            
+            camera.aspect = (float)g_newW / g_newH;
+            screenW = (float)g_newW;
+            screenH = (float)g_newH;
+            g_resizePending = false;
         }
 
         if (!isRunning)
@@ -787,8 +875,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         gfx.context->PSSetShaderResources(6, 1, shadowMap.shadowSRV.GetAddressOf());   // t6 = 그림자 맵
         
-        viewport.Width    = 1280.0f;
-        viewport.Height   = 720.0f;
+        viewport.Width    = screenW;
+        viewport.Height   = screenH;
         gfx.context->RSSetViewports(1, &viewport);
 
         const bool spaceHeld = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
@@ -940,11 +1028,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         gpuProfiler.Mark(gfx.context.Get(), 5);
         
-        CBFxaa cbFxaa;
-        cbFxaa.rcpFrame = { 1.0f / fxaa.ldr.width, 1.0f / fxaa.ldr.height };
-        cbFxaa.enabled = 1;
-        cbFxaa.enabled = (GetAsyncKeyState('F') & 0x8000) ? 0 : 1;
-        UpdateCB(gfx.context.Get(), fxaa.cbFxaa.Get(), cbFxaa);
+        fxaa.data.enabled = (GetAsyncKeyState('F') & 0x8000) ? 0 : 1;
+        UpdateCB(gfx.context.Get(), fxaa.cbFxaa.Get(), fxaa.data);
         gfx.context->PSSetConstantBuffers(4, 1, fxaa.cbFxaa.GetAddressOf());
         
         gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), nullptr);
