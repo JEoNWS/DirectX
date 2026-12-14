@@ -11,6 +11,7 @@
 #include "PostProcess.h"
 #include "GpuProfiler.h"
 #include "stb_image.h"
+#include "RenderPass.h"
 
 #pragma comment(lib, "d3d11.lib")
 
@@ -145,8 +146,7 @@ HRESULT CreateMainWindow(HINSTANCE instance, int showCommand, HWND& window)
 
 HRESULT CreateBackBufferTargets(Graphics& gfx, UINT w, UINT h)
 {
-    ComPtr<ID3D11Texture2D> backBuffer;
-    HRESULT hr = gfx.swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
+    HRESULT hr = gfx.swapChain->GetBuffer(0, IID_PPV_ARGS(gfx.backBuffer.tex.GetAddressOf()));
     if (FAILED(hr))
         return hr;
     
@@ -154,9 +154,12 @@ HRESULT CreateBackBufferTargets(Graphics& gfx, UINT w, UINT h)
     rtvDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     
-    hr = gfx.device->CreateRenderTargetView(backBuffer.Get(), &rtvDesc, gfx.rtv.GetAddressOf());
+    hr = gfx.device->CreateRenderTargetView(gfx.backBuffer.tex.Get(), &rtvDesc, gfx.backBuffer.rtv.GetAddressOf());
     if (FAILED(hr))
         return hr;
+    
+    gfx.backBuffer.width  = w;
+    gfx.backBuffer.height = h;
     
     D3D11_TEXTURE2D_DESC depthDesc {};
     depthDesc.Width = w;
@@ -168,11 +171,14 @@ HRESULT CreateBackBufferTargets(Graphics& gfx, UINT w, UINT h)
     depthDesc.Usage = D3D11_USAGE_DEFAULT;
     depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     
-    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, gfx.depthStencil.GetAddressOf());
+    gfx.depth.width = w;
+    gfx.depth.height = h;
+    
+    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, gfx.depth.tex.GetAddressOf());
     if (FAILED(hr))
         return hr;
     
-    hr = gfx.device->CreateDepthStencilView(gfx.depthStencil.Get(), nullptr, gfx.dsv.GetAddressOf());
+    hr = gfx.device->CreateDepthStencilView(gfx.depth.tex.Get(), nullptr, gfx.depth.dsv.GetAddressOf());
     if (FAILED(hr))
         return hr;
     
@@ -291,9 +297,10 @@ HRESULT ResizeBackBuffer(Graphics& gfx, UINT w, UINT h)
     gfx.context->OMSetRenderTargets(0, nullptr, nullptr);
     
     // 2. gfx.rtv, gfx.dsv, gfx.depthStencil Reset
-    gfx.rtv.Reset();
-    gfx.dsv.Reset();
-    gfx.depthStencil.Reset();
+    gfx.backBuffer.tex.Reset();
+    gfx.backBuffer.rtv.Reset();
+    gfx.depth.dsv.Reset();
+    gfx.depth.tex.Reset();
     
     // 3. swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)
     HRESULT hr = gfx.swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
@@ -779,7 +786,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     hr = gpuProfiler.Init(gfx.device.Get());
     if (FAILED(hr))
         return hr;
-    
+
+    PassRunner runner;
+
     float screenW = 1280.0f;
     float screenH = 720.0f;
     
@@ -832,25 +841,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         drawCalls = 0;
         triangles = 0;
         
-        D3D11_VIEWPORT viewport{};
-        viewport.TopLeftX = 0.0f;
-        viewport.TopLeftY = 0.0f;
-        viewport.MinDepth = 0.0f;     // 깊이 범위: 셰이더의 깊이 0~1을 깊이 버퍼에 0~1 그대로 기록 (가까울수록 0, 멀수록 1)
-        viewport.MaxDepth = 1.0f;
-
         auto tCpuStart = std::chrono::high_resolution_clock::now();
         gpuProfiler.BeginFrame(gfx.context.Get());
         gpuProfiler.Mark(gfx.context.Get(), 0);
         
         // [그림자 패스 맨 앞] — OMSetRenderTargets(0, nullptr, shadowDSV)보다 먼저
-        ID3D11ShaderResourceView* nullSRV = nullptr;
-        gfx.context->PSSetShaderResources(6, 1, &nullSRV);    // t6 해제
-        gfx.context->OMSetRenderTargets(0, nullptr, shadowMap.shadowDSV.Get());
-        gfx.context->ClearDepthStencilView(shadowMap.shadowDSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        PassDesc shadow;
+        shadow.name = "Shadow";
+        shadow.depth = &shadowMap.depth;
+        shadow.depthLoad = LoadAction::Clear;
         
-        viewport.Width = shadowMap.shadowMapSize;
-        viewport.Height = shadowMap.shadowMapSize;
-        gfx.context->RSSetViewports(1, &viewport);
+        runner.BeginPass(gfx.context.Get(), shadow);
         
         // 그림자 패스: 바깥에서 DSV·뷰포트·VS(shadow)·PS(nullptr)를 정한 뒤
         gfx.context->VSSetShader(shadowMap.shadowShaders.vs.Get(), nullptr, 0);
@@ -858,26 +859,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->PSSetShader(nullptr, nullptr, 0);
         
         drawScene(lightVP, useCulling, useInstancing, shadowMap.shadowShaders, shadowInst, true);
-
+        
+        runner.EndPass(gfx.context.Get(), shadow);
         gpuProfiler.Mark(gfx.context.Get(), 1);   // 그림자 패스 끝
 
         const bool msaaOn = !(GetAsyncKeyState('M') & 0x8000);   // M 누르는 동안 MSAA 끔
-
-        if (msaaOn)
-        {
-            gfx.context->OMSetRenderTargets(1, msaa.rtv.GetAddressOf(), msaa.dsv.Get());
-        }
-        else
-        {
-            ID3D11RenderTargetView* targets[] = { hdr.rt.rtv.Get() };
-            gfx.context->OMSetRenderTargets(1, targets, gfx.dsv.Get());
-        }
-        gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
-        gfx.context->PSSetShaderResources(6, 1, shadowMap.shadowSRV.GetAddressOf());   // t6 = 그림자 맵
-        
-        viewport.Width    = screenW;
-        viewport.Height   = screenH;
-        gfx.context->RSSetViewports(1, &viewport);
 
         const bool spaceHeld = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
 
@@ -900,17 +886,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         XMStoreFloat4x4(&cb.world, world);
         cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
         UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
-
-        if (msaaOn)
-        {
-            gfx.context->ClearRenderTargetView(msaa.rtv.Get(), background);
-            gfx.context->ClearDepthStencilView(msaa.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-        }
-        else
-        {
-            gfx.context->ClearRenderTargetView(hdr.rt.rtv.Get(), background);
-            gfx.context->ClearDepthStencilView(gfx.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-        }
         
         if (GetAsyncKeyState('E')    & 0x8000) cbPost.exposure  += 0.5f * dt;
         if (GetAsyncKeyState('Q')    & 0x8000) cbPost.exposure  -= 0.5f * dt;
@@ -951,10 +926,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         const float useNrm = (GetAsyncKeyState('N') & 0x8000) ? 0.0f : 1.0f;   // N을 누르고 있는 동안 노멀맵 끔
         mat.useAlbedoTex = useTex;  mat.useNormalMap = useNrm;
         
+        // 메인 패스
+        PassDesc mainPass;
+        mainPass.name      = "Main";
+        mainPass.reads     = { {6, shadowMap.depth.srv.Get()} };          // t6 = 그림자 맵
+        mainPass.writes    = { msaaOn ? &msaa.color : &hdr.rt };
+        mainPass.depth     = msaaOn ? &msaa.depth : &gfx.depth;
+        mainPass.colorLoad = LoadAction::Clear;
+        mainPass.depthLoad = LoadAction::Clear;
+        for (int i = 0; i < 4; ++i)
+        {
+            mainPass.clearColor[i] = background[i];
+        }
+        runner.BeginPass(gfx.context.Get(), mainPass);
+        
         const ShaderSet& cur = usePbr ? forward.pbr : forward.phong;  // 이번 프레임에 쓸 세트 (복사 아님, 참조)
         gfx.context->VSSetShader(cur.vs.Get(), nullptr, 0);
         gfx.context->RSSetState(forward.rasterizerState.Get());
         gfx.context->PSSetShader(cur.ps.Get(), nullptr, 0);
+        gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         
         UINT stride = sizeof(Vertex), offset = 0;                 // 루프 안에서 새로 선언 (SetUpTriangle의 것과 별개 변수)
         if (useGrid)
@@ -970,24 +960,47 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             ++drawCalls;
             triangles += curMesh->indexCount / 3;
         }
+        runner.EndPass(gfx.context.Get(), mainPass);
         
         gpuProfiler.Mark(gfx.context.Get(), 2);
         
         if (msaaOn)
-            gfx.context->ResolveSubresource(hdr.rt.tex.Get(), 0, msaa.tex.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            gfx.context->ResolveSubresource(hdr.rt.tex.Get(), 0, msaa.color.tex.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
         gpuProfiler.Mark(gfx.context.Get(), 3);
-        
+
+        // 매 프레임 PassDesc 구성 — 리사이즈로 SRV/RTV가 다시 만들어져도 항상 최신 포인터를 씀
+        PassDesc bright;
+        bright.name   = "Bright";
+        bright.reads  = { {6, hdr.rt.srv.Get()} };
+        bright.writes = { &bloom.a };
+
+        PassDesc horizontalBlur;
+        horizontalBlur.name   = "HorizontalBlur";
+        horizontalBlur.reads  = { {7, bloom.a.srv.Get()} };
+        horizontalBlur.writes = { &bloom.b };
+
+        PassDesc verticalBlur;
+        verticalBlur.name   = "VerticalBlur";
+        verticalBlur.reads  = { {7, bloom.b.srv.Get()} };
+        verticalBlur.writes = { &bloom.a };
+
+        PassDesc toneMap;
+        toneMap.name   = "ToneMap";
+        toneMap.reads  = { {6, hdr.rt.srv.Get()}, {7, bloom.a.srv.Get()} };
+        toneMap.writes = { &fxaa.ldr };
+
+        PassDesc fxaaPass;
+        fxaaPass.name   = "FxaaPass";
+        fxaaPass.reads  = { {8, fxaa.ldr.srv.Get()} };
+        fxaaPass.writes = { &gfx.backBuffer };
+
         // ── bright pass ──
-        gfx.context->PSSetShaderResources(7, 1, &nullSRV);    // t7 해제
-        gfx.context->OMSetRenderTargets(1, bloom.a.rtv.GetAddressOf(), nullptr);
-        gfx.context->PSSetShaderResources(6, 1, hdr.rt.srv.GetAddressOf());    
-        viewport.Width = bloom.a.width;
-        viewport.Height = bloom.a.height;
-        gfx.context->RSSetViewports(1, &viewport);
         gfx.context->VSSetShader(bloom.bright.vs.Get(), nullptr, 0);
         gfx.context->PSSetShader(bloom.bright.ps.Get(), nullptr, 0);
+        runner.BeginPass(gfx.context.Get(), bright);
         gfx.context->Draw(3, 0);
+        runner.EndPass(gfx.context.Get(), bright);
 
         // ── 블러 공통 (가로·세로 둘 다 같음) ──
         gfx.context->VSSetShader(bloom.blur.vs.Get(), nullptr, 0);
@@ -999,44 +1012,39 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         // ── 블러 가로: a 읽기 → b 쓰기 ──
         cbBlur.texelDir = { 1.0f / bloom.a.width, 0.0f };
         UpdateCB(gfx.context.Get(), bloom.cbBlur.Get(), cbBlur);
-        gfx.context->OMSetRenderTargets(1, bloom.b.rtv.GetAddressOf(), nullptr);
-        gfx.context->PSSetShaderResources(7, 1, bloom.a.srv.GetAddressOf());    // t7
+        runner.BeginPass(gfx.context.Get(), horizontalBlur);
         gfx.context->Draw(3, 0);
+        runner.EndPass(gfx.context.Get(), horizontalBlur);
 
         // ── 블러 세로: b 읽기 → a 쓰기 ──
         cbBlur.texelDir = { 0.0f, 1.0f / bloom.a.height };
         UpdateCB(gfx.context.Get(), bloom.cbBlur.Get(), cbBlur);
-        gfx.context->PSSetShaderResources(7, 1, &nullSRV);    // t7 해제
-        gfx.context->OMSetRenderTargets(1, bloom.a.rtv.GetAddressOf(), nullptr);
-        gfx.context->PSSetShaderResources(7, 1, bloom.b.srv.GetAddressOf());
+        runner.BeginPass(gfx.context.Get(), verticalBlur);
         gfx.context->Draw(3, 0);
+        runner.EndPass(gfx.context.Get(), verticalBlur);
 
         gpuProfiler.Mark(gfx.context.Get(), 4);
         
         // ── 톤 매핑 ──
-        viewport.Width = hdr.rt.width;
-        viewport.Height = hdr.rt.height;
-        gfx.context->RSSetViewports(1, &viewport);
         gfx.context->PSSetConstantBuffers(2, 1, hdr.cbPost.GetAddressOf());
-        gfx.context->PSSetShaderResources(8, 1, &nullSRV);
-        gfx.context->OMSetRenderTargets(1, fxaa.ldr.rtv.GetAddressOf(), nullptr);
         gfx.context->VSSetShader(hdr.tonemap.vs.Get(), nullptr, 0);
         gfx.context->PSSetShader(hdr.tonemap.ps.Get(), nullptr, 0);
-        gfx.context->PSSetShaderResources(6, 1, hdr.rt.srv.GetAddressOf());
-        gfx.context->PSSetShaderResources(7, 1, bloom.a.srv.GetAddressOf());   // t7 = 최종 블룸
+        runner.BeginPass(gfx.context.Get(), toneMap);
         gfx.context->Draw(3, 0);
+        runner.EndPass(gfx.context.Get(), toneMap);
         
         gpuProfiler.Mark(gfx.context.Get(), 5);
         
+        // FXAA
         fxaa.data.enabled = (GetAsyncKeyState('F') & 0x8000) ? 0 : 1;
         UpdateCB(gfx.context.Get(), fxaa.cbFxaa.Get(), fxaa.data);
         gfx.context->PSSetConstantBuffers(4, 1, fxaa.cbFxaa.GetAddressOf());
         
-        gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), nullptr);
         gfx.context->VSSetShader(fxaa.fxaa.vs.Get(), nullptr, 0);
         gfx.context->PSSetShader(fxaa.fxaa.ps.Get(), nullptr, 0);
-        gfx.context->PSSetShaderResources(8, 1, fxaa.ldr.srv.GetAddressOf());
+        runner.BeginPass(gfx.context.Get(), fxaaPass);
         gfx.context->Draw(3, 0);
+        runner.EndPass(gfx.context.Get(), fxaaPass);
         
         gpuProfiler.Mark(gfx.context.Get(), 6);   // fxaa 끝
         gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기

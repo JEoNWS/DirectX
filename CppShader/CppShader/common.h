@@ -9,6 +9,8 @@
 #include <vector>
 #include <cstdint>
 
+#include "Texture.h"
+
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
 
@@ -32,9 +34,8 @@ struct Graphics
     ComPtr<ID3D11Device>           device;
     ComPtr<ID3D11DeviceContext>    context;
     ComPtr<IDXGISwapChain>         swapChain;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11Texture2D>        depthStencil;
-    ComPtr<ID3D11DepthStencilView> dsv;
+    RenderTexture                  backBuffer;
+    DepthTexture                   depth;
     ComPtr<ID3D11DepthStencilState> depthStencilState;
 };
 

@@ -68,7 +68,7 @@ HRESULT Environment::InitEnvironment(Graphics& gfx)
     if (FAILED(hr)) return hr;
 
     // 기존 Viewport, RTV로 되돌리기
-    gfx.context->OMSetRenderTargets(1, gfx.rtv.GetAddressOf(), gfx.dsv.Get());
+    gfx.context->OMSetRenderTargets(1, gfx.backBuffer.rtv.GetAddressOf(), gfx.depth.dsv.Get());
     gfx.context->RSSetViewports(1, &currentViewport);
 
     return S_OK;

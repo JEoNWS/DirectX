@@ -143,6 +143,11 @@ HRESULT MsaaPass::InitMsaa(Graphics& gfx)
 
 HRESULT MsaaPass::OnResize(Graphics& gfx, UINT w, UINT h)
 {
+    color.width = w;
+    color.height = h;
+    depth.width = w;
+    depth.height = h;
+    
     D3D11_TEXTURE2D_DESC texDesc{};
     texDesc.Width = w;
     texDesc.Height = h;
@@ -155,11 +160,11 @@ HRESULT MsaaPass::OnResize(Graphics& gfx, UINT w, UINT h)
     texDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
     texDesc.CPUAccessFlags = 0;
     
-    HRESULT hr = gfx.device->CreateTexture2D(&texDesc, nullptr, tex.ReleaseAndGetAddressOf());
+    HRESULT hr = gfx.device->CreateTexture2D(&texDesc, nullptr, color.tex.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
     
-    hr = gfx.device->CreateRenderTargetView(tex.Get(), nullptr, rtv.ReleaseAndGetAddressOf());
+    hr = gfx.device->CreateRenderTargetView(color.tex.Get(), nullptr, color.rtv.ReleaseAndGetAddressOf());
     if (FAILED(hr)) 
         return hr;
     
@@ -173,11 +178,11 @@ HRESULT MsaaPass::OnResize(Graphics& gfx, UINT w, UINT h)
     depthDesc.Usage = D3D11_USAGE_DEFAULT;
     depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     
-    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, depthTex.ReleaseAndGetAddressOf());
+    hr = gfx.device->CreateTexture2D(&depthDesc, nullptr, depth.tex.ReleaseAndGetAddressOf());
     if (FAILED(hr))
         return hr;
     
-    hr = gfx.device->CreateDepthStencilView(depthTex.Get(), nullptr, dsv.ReleaseAndGetAddressOf());
+    hr = gfx.device->CreateDepthStencilView(depth.tex.Get(), nullptr, depth.dsv.ReleaseAndGetAddressOf());
     if (FAILED(hr))
         return hr;
     

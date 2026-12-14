@@ -158,10 +158,12 @@
     <ClCompile Include="GpuProfiler.cpp" />
     <ClCompile Include="mesh.cpp" />
     <ClCompile Include="PostProcess.cpp" />
+    <ClCompile Include="RenderPass.cpp" />
     <ClCompile Include="ShadowPass.cpp" />
     <ClCompile Include="Environment.cpp" />
     <ClCompile Include="Material.cpp" />
     <ClCompile Include="ForwardPass.cpp" />
+    <ClCompile Include="Texture.cpp" />
     <None Include="blur.hlsl" />
     <None Include="bright.hlsl" />
     <None Include="fxaa.hlsl" />
@@ -181,10 +183,12 @@
     <ClInclude Include="GpuProfiler.h" />
     <ClInclude Include="mesh.h" />
     <ClInclude Include="PostProcess.h" />
+    <ClInclude Include="RenderPass.h" />
     <ClInclude Include="ShadowPass.h" />
     <ClInclude Include="Environment.h" />
     <ClInclude Include="Material.h" />
     <ClInclude Include="ForwardPass.h" />
+    <ClInclude Include="Texture.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

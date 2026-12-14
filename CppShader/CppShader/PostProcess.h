@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "common.h"
+#include "Texture.h"
 
 struct CBPost
 {
@@ -7,14 +8,6 @@ struct CBPost
     float mode;
     float bloomStrength;   // 블룸 세기 (0이면 끔)
     float padP;
-};
-
-struct RenderTexture              // "그릴 수도 있고 읽을 수도 있는 텍스처" 한 세트
-{
-    ComPtr<ID3D11Texture2D>          tex;   // 실제 저장소
-    ComPtr<ID3D11RenderTargetView>   rtv;   // 쓰기 창구
-    ComPtr<ID3D11ShaderResourceView> srv;   // 읽기 창구
-    UINT width = 0, height = 0;
 };
 
 struct CBBlur
@@ -71,10 +64,8 @@ public:
 class MsaaPass
 {
 public:
-    ComPtr<ID3D11Texture2D>        tex;       // 4x 색 (HDR 포맷)
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11Texture2D>        depthTex;  // 4x 깊이
-    ComPtr<ID3D11DepthStencilView> dsv;
+    RenderTexture color;
+    DepthTexture depth;
     UINT sampleCount = 4;
 
     HRESULT InitMsaa(Graphics& gfx);

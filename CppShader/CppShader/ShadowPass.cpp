@@ -3,6 +3,9 @@
 HRESULT ShadowPass::InitShadow(Graphics& gfx)
 {
     shadowMapSize = 2048;   // 새 변수: 그림자 맵 해상도. 패스 1 뷰포트에도 다시 씀
+    
+    depth.width = shadowMapSize;
+    depth.height = shadowMapSize;
 
     D3D11_TEXTURE2D_DESC sd{};
     sd.Width = shadowMapSize;
@@ -14,7 +17,7 @@ HRESULT ShadowPass::InitShadow(Graphics& gfx)
     sd.Usage = D3D11_USAGE_DEFAULT;
     sd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
 
-    HRESULT hr = gfx.device->CreateTexture2D(&sd, nullptr, shadowTex.GetAddressOf());
+    HRESULT hr = gfx.device->CreateTexture2D(&sd, nullptr, depth.tex.GetAddressOf());
     if (FAILED(hr)) return hr;
     
     D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
@@ -22,7 +25,7 @@ HRESULT ShadowPass::InitShadow(Graphics& gfx)
     dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     dsvDesc.Texture2D.MipSlice = 0;
     
-    hr = gfx.device->CreateDepthStencilView(shadowTex.Get(), &dsvDesc, shadowDSV.GetAddressOf());
+    hr = gfx.device->CreateDepthStencilView(depth.tex.Get(), &dsvDesc, depth.dsv.GetAddressOf());
     if (FAILED(hr)) return hr;
     
     D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
@@ -31,7 +34,7 @@ HRESULT ShadowPass::InitShadow(Graphics& gfx)
     srvDesc.Texture2D.MipLevels = sd.MipLevels;
     srvDesc.Texture2D.MostDetailedMip = 0;
     
-    hr = gfx.device->CreateShaderResourceView(shadowTex.Get(), &srvDesc, shadowSRV.GetAddressOf());
+    hr = gfx.device->CreateShaderResourceView(depth.tex.Get(), &srvDesc, depth.srv.GetAddressOf());
     if (FAILED(hr)) return hr;
 
     D3D11_RASTERIZER_DESC rsDesc{};

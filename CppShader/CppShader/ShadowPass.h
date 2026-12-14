@@ -5,9 +5,7 @@
 class ShadowPass
 {
 public:
-    ComPtr<ID3D11Texture2D> shadowTex;
-    ComPtr<ID3D11DepthStencilView> shadowDSV;
-    ComPtr<ID3D11ShaderResourceView> shadowSRV;
+    DepthTexture depth;
     ComPtr<ID3D11RasterizerState> shadowRS;
     ComPtr<ID3D11SamplerState> cmpSampler;
     UINT shadowMapSize;
