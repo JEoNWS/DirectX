@@ -13,6 +13,11 @@
 #include "stb_image.h"
 #include "RenderPass.h"
 
+#include "imgui.h"
+#include "imgui_impl_win32.h"
+#include "imgui_impl_dx11.h"
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
 #pragma comment(lib, "d3d11.lib")
 
 struct CBTransform
@@ -92,6 +97,9 @@ static bool g_resizePending = false;    // "다음 프레임 전에 크기 바�
 // Windows calls this function when a message reaches our window.
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    if (ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam))
+        return true;
+    
     // 창 크기 변경
     if (message == WM_SIZE && wParam != SIZE_MINIMIZED && LOWORD(lParam) >= 2 && HIWORD(lParam) >= 2)
     {
@@ -155,6 +163,14 @@ HRESULT CreateBackBufferTargets(Graphics& gfx, UINT w, UINT h)
     rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     
     hr = gfx.device->CreateRenderTargetView(gfx.backBuffer.tex.Get(), &rtvDesc, gfx.backBuffer.rtv.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    D3D11_RENDER_TARGET_VIEW_DESC uiRtvDesc{};                 // RTV를 어떤 포맷/차원으로 만들지 지정
+    uiRtvDesc.Format        = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uiRtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    
+    hr = gfx.device->CreateRenderTargetView(gfx.backBuffer.tex.Get(), &uiRtvDesc, gfx.uiRtv.GetAddressOf());
     if (FAILED(hr))
         return hr;
     
@@ -301,6 +317,7 @@ HRESULT ResizeBackBuffer(Graphics& gfx, UINT w, UINT h)
     gfx.backBuffer.rtv.Reset();
     gfx.depth.dsv.Reset();
     gfx.depth.tex.Reset();
+    gfx.uiRtv.Reset();
     
     // 3. swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)
     HRESULT hr = gfx.swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
@@ -391,6 +408,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     hr = InitD3D(window, gfx);
     if (FAILED(hr))
         return 1;
+    
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();          // ImGui 전체 상태(CPU 쪽) 생성
+    ImGui::StyleColorsDark();
+    ImGui_ImplWin32_Init(window);    // 창 연결
+    ImGui_ImplDX11_Init(gfx.device.Get(), gfx.context.Get());   // 장치·컨텍스트 연결
     
     Environment env;
     hr = env.InitEnvironment(gfx);
@@ -547,14 +570,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     GetCursorPos(&lastMouse);
     
     bool usePbr = false;                                  // 루프 밖: 지금 어느 쪽을 쓰는지 기억
-    bool useSphere = false;
-    bool useGrid = false;
-    bool useStress = false;
-    int drawCalls = 0;
-    int triangles = 0;
+    bool useAlbedoTex = true;
+    bool useNormalMap = true;
+    int toneMode = 0;
+    int sceneMode = 0;
     bool useCulling = false;
     bool useInstancing = false;
     bool useLod = true;
+    bool useFxaa = true;
+    bool useMsaa = true;
+    
+    int drawCalls = 0;
+    int triangles = 0;
     const Mesh* curMesh = &cube;                          // 복사 대신 가리키기만 함
     
     ShadowPass shadowMap;
@@ -573,7 +600,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
         int N = 5;
         float spacing = 1.2f;
-        if (useStress)
+        if (sceneMode == 3)
         {
             N = 40;
             spacing = 1.25f;
@@ -596,7 +623,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
                     float x = (col - mid) * spacing;
                     float y = (mid - row) * spacing;
-                    XMFLOAT3 pos = useStress ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
+                    XMFLOAT3 pos = sceneMode == 3 ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
 
                     if (isCullingOn)
                     {
@@ -691,7 +718,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
                     float x = (col - mid) * spacing;
                     float y = (mid - row) * spacing;
-                    XMFLOAT3 pos = useStress ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
+                    XMFLOAT3 pos = sceneMode == 3 ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
 
                     if (isCullingOn)
                     {
@@ -791,6 +818,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
     float screenW = 1280.0f;
     float screenH = 720.0f;
+    bool isShowUI = true;
     
     while (isRunning)
     {
@@ -838,6 +866,50 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             WaitMessage();
             continue;
         }
+        
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) isShowUI = !isShowUI;   // false = 꾹 눌러도 반복 안 함
+        if (isShowUI)
+        {
+            ImGui::Begin("Renderer");                 // 창 시작 (제목 = 창 ID)
+
+            if (ImGui::CollapsingHeader("Main"))
+            {
+                ImGui::Checkbox("Pbr", &usePbr);
+                ImGui::Checkbox("Texture", &useAlbedoTex);
+                ImGui::Checkbox("Normal", &useNormalMap);
+                ImGui::SliderFloat("Exposure", &cbPost.exposure, 0.1f, 5.0f);
+                ImGui::Checkbox("MSAA", &useMsaa);
+                ImGui::RadioButton("Clip",     &toneMode, 0); ImGui::SameLine();   // SameLine = 다음 위젯을 같은 줄에
+                ImGui::RadioButton("Reinhard", &toneMode, 1); ImGui::SameLine();
+                ImGui::RadioButton("ACES",     &toneMode, 2);
+                ImGui::Checkbox("Lod", &useLod);
+                ImGui::RadioButton("Cube", &sceneMode, 0); ImGui::SameLine();
+                ImGui::RadioButton("Sphere", &sceneMode, 1); ImGui::SameLine();
+                ImGui::RadioButton("Grid", &sceneMode, 2); ImGui::SameLine();
+                ImGui::RadioButton("Stress", &sceneMode, 3);
+                
+                if (usePbr)
+                {
+                    ImGui::SliderFloat("Metalic", &mat.metallic, 0.0f, 1.0f);
+                    ImGui::SliderFloat("Roughness", &mat.roughness, 0.0f, 1.0f);
+                }
+            }
+            if (ImGui::CollapsingHeader("Post"))      // 접었다 펴는 구역
+            {
+                ImGui::Checkbox("FXAA", &useFxaa);
+                ImGui::SliderFloat("BloomStrength", &cbPost.bloomStrength, 0.0f, 1.0f);
+                ImGui::Checkbox("Culling", &useCulling);
+                ImGui::Checkbox("Instancing", &useInstancing);
+            }
+
+            ImGui::End();                              // Begin과 반드시 짝
+        }
+        
+        ImGuiIO& io = ImGui::GetIO();   // CreateContext가 만든 ImGui 전역 입력 상태의 참조
+        
         drawCalls = 0;
         triangles = 0;
         
@@ -863,23 +935,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         runner.EndPass(gfx.context.Get(), shadow);
         gpuProfiler.Mark(gfx.context.Get(), 1);   // 그림자 패스 끝
 
-        const bool msaaOn = !(GetAsyncKeyState('M') & 0x8000);   // M 누르는 동안 MSAA 끔
+        const float background[] = {0.0f, 0.0f, 0.05f, 1.0f};
 
-        const bool spaceHeld = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
-
-        const float background[] = {
-            spaceHeld ? 1.0f : 0.0f,
-            spaceHeld ? 0.0f : 0.0f,
-            spaceHeld ? 0.0f : 0.05f,
-            1.0f
-        };
-        
         // 프로그램 시작 후 흐른 시간(초)
         const float totalTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
         const float dt = totalTime - prevTime;          // 이번 프레임에 흐른 시간(초)
         avgFrameMs = avgFrameMs * 0.95f + dt * 1000.0f * 0.05f;
-        CameraMovement(camera, lastMouse, totalTime - prevTime);
         prevTime = totalTime;
+        if (!io.WantCaptureMouse && !io.WantCaptureKeyboard)
+        {
+            CameraMovement(camera, lastMouse, dt);
+        }
         XMMATRIX world = XMMatrixRotationY(totalTime);
         CBTransform cb;
         XMStoreFloat4x4(&cb.wvp, world * camera.View() * camera.Projection());   // row-vector 방식이라 World → View → Projection 순서로 곱함
@@ -887,51 +953,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
         UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
         
-        if (GetAsyncKeyState('E')    & 0x8000) cbPost.exposure  += 0.5f * dt;
-        if (GetAsyncKeyState('Q')    & 0x8000) cbPost.exposure  -= 0.5f * dt;
-        cbPost.exposure = max(0.1f, cbPost.exposure);
-        float useMode = 0.0f;
-        if (GetAsyncKeyState('R') & 0x8000)
-            useMode = 0.0f;
-        else if (GetAsyncKeyState('Y') & 0x8000)
-            useMode = 2.0f;
-        else
-            useMode = 1.0f;
-        cbPost.mode = useMode;
-        cbPost.bloomStrength = (GetAsyncKeyState('B') & 0x8000) ? 0.0f : 1.0f;   // B 누르는 동안 블룸 끔
+        cbPost.mode = static_cast<float>(toneMode);
         UpdateCB(gfx.context.Get(), hdr.cbPost.Get(), cbPost);
-        useCulling = !(GetAsyncKeyState('C') & 0x8000);
-        useInstancing = !(GetAsyncKeyState('I') & 0x8000);
-        useLod = !(GetAsyncKeyState('L') & 0x8000);
-        useLod = !(GetAsyncKeyState('L') & 0x8000);
         
-        // 재질 조절 (↑↓ = metallic, ←→ = roughness)
-        if (GetAsyncKeyState(VK_UP)    & 0x8000) mat.metallic  += 0.5f * dt;
-        if (GetAsyncKeyState(VK_DOWN)  & 0x8000) mat.metallic  -= 0.5f * dt;
-        if (GetAsyncKeyState(VK_RIGHT) & 0x8000) mat.roughness += 0.5f * dt;
-        if (GetAsyncKeyState(VK_LEFT)  & 0x8000) mat.roughness -= 0.5f * dt;
         mat.metallic = max(0, min(1, mat.metallic)); // 0~1로 제한 (카메라 pitch 제한 코드와 같은 방식)
         mat.roughness = max(0, min(1, mat.roughness));
+        mat.useAlbedoTex = useAlbedoTex;  
+        mat.useNormalMap = useNormalMap;
         UpdateCB<CBMaterial>(gfx.context.Get(), cbMaterial.Get(), mat);
-        
-        // 키 입력: 1/2 = Phong/PBR, 3/4/5 = 메시 선택
-        if (GetAsyncKeyState('1') & 0x8000) usePbr = false;
-        if (GetAsyncKeyState('2') & 0x8000) usePbr = true;
-        if (GetAsyncKeyState('3') & 0x8000) { useGrid = false; useSphere = false; }
-        if (GetAsyncKeyState('4') & 0x8000) { useGrid = false; useSphere = true;  }
-        if (GetAsyncKeyState('5') & 0x8000) { useGrid = true; useStress = false; }
-        if (GetAsyncKeyState('6') & 0x8000) { useGrid = true; useStress = true;  }
-        
-        const float useTex = (GetAsyncKeyState('T') & 0x8000) ? 0.0f : 1.0f;   // T를 누르고 있는 동안 알베도 텍스처 끔
-        const float useNrm = (GetAsyncKeyState('N') & 0x8000) ? 0.0f : 1.0f;   // N을 누르고 있는 동안 노멀맵 끔
-        mat.useAlbedoTex = useTex;  mat.useNormalMap = useNrm;
         
         // 메인 패스
         PassDesc mainPass;
         mainPass.name      = "Main";
         mainPass.reads     = { {6, shadowMap.depth.srv.Get()} };          // t6 = 그림자 맵
-        mainPass.writes    = { msaaOn ? &msaa.color : &hdr.rt };
-        mainPass.depth     = msaaOn ? &msaa.depth : &gfx.depth;
+        mainPass.writes    = { useMsaa ? &msaa.color : &hdr.rt };
+        mainPass.depth     = useMsaa ? &msaa.depth : &gfx.depth;
         mainPass.colorLoad = LoadAction::Clear;
         mainPass.depthLoad = LoadAction::Clear;
         for (int i = 0; i < 4; ++i)
@@ -947,13 +983,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         
         UINT stride = sizeof(Vertex), offset = 0;                 // 루프 안에서 새로 선언 (SetUpTriangle의 것과 별개 변수)
-        if (useGrid)
+        if (sceneMode >= 2)
         {
             drawScene(camera.View() * camera.Projection(), useCulling, useInstancing, cur, pbrInst, false);
         }
         else
         {
-            curMesh = useSphere ? &sphere : &cube;
+            curMesh = sceneMode == 1 ? &sphere : &cube;
             gfx.context->IASetVertexBuffers(0, 1, curMesh->vb.GetAddressOf(), &stride, &offset);
             gfx.context->IASetIndexBuffer(curMesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
             gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
@@ -964,7 +1000,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         gpuProfiler.Mark(gfx.context.Get(), 2);
         
-        if (msaaOn)
+        if (useMsaa)
             gfx.context->ResolveSubresource(hdr.rt.tex.Get(), 0, msaa.color.tex.Get(), 0, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
         gpuProfiler.Mark(gfx.context.Get(), 3);
@@ -1036,7 +1072,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gpuProfiler.Mark(gfx.context.Get(), 5);
         
         // FXAA
-        fxaa.data.enabled = (GetAsyncKeyState('F') & 0x8000) ? 0 : 1;
+        fxaa.data.enabled = useFxaa;
         UpdateCB(gfx.context.Get(), fxaa.cbFxaa.Get(), fxaa.data);
         gfx.context->PSSetConstantBuffers(4, 1, fxaa.cbFxaa.GetAddressOf());
         
@@ -1049,6 +1085,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gpuProfiler.Mark(gfx.context.Get(), 6);   // fxaa 끝
         gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
 
+        // UI용 RTV를 OM에 연결
+        gfx.context->OMSetRenderTargets(1, gfx.uiRtv.GetAddressOf(), nullptr);
+        ImGui::Render();
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        
         // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
         wchar_t title[320];
         float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
@@ -1070,5 +1111,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
             return 1;
         }
     }
+    
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    
     return 0;
 }

@@ -37,6 +37,7 @@ struct Graphics
     RenderTexture                  backBuffer;
     DepthTexture                   depth;
     ComPtr<ID3D11DepthStencilState> depthStencilState;
+    ComPtr<ID3D11RenderTargetView> uiRtv;
 };
 
 // 한 .hlsl 파일에서 VSMain/PSMain을 컴파일해 ShaderSet을 만든다.
