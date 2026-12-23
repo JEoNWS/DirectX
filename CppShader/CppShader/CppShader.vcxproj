@@ -192,6 +192,7 @@
     <None Include="tonemap.hlsl" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AvgCounter.h" />
     <ClInclude Include="common.h" />
     <ClInclude Include="GpuProfiler.h" />
     <ClInclude Include="imgui\backends\imgui_impl_dx11.h" />

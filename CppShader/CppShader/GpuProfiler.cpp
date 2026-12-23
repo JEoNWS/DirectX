@@ -51,6 +51,6 @@ void GpuProfiler::EndFrame(ID3D11DeviceContext* ctx)
     for (int m = 0; m + 1 < used[cur]; ++m)
     {
         float ms = float(double(t[m + 1] - t[m]) / double(dj.Frequency) * 1000.0);
-        avgMs[m] = avgMs[m] * 0.95f + ms * 0.05f;   // 흔들림 줄이기 (지수 이동 평균)
+        avg[m].Add(ms);
     }
 }

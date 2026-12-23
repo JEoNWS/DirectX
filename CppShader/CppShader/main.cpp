@@ -204,7 +204,7 @@ HRESULT CreateMainWindow(HINSTANCE instance, int showCommand, HWND& window)
         return HRESULT_FROM_WIN32(GetLastError());
 
     RECT bounds{0, 0, 1280, 720};
-    if (!AdjustWindowRect(&bounds, WS_OVERLAPPEDWINDOW, FALSE))
+    if (!AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForSystem()))
         return HRESULT_FROM_WIN32(GetLastError());
 
     window = CreateWindowExW(
@@ -652,6 +652,7 @@ void DrawInstanced(ID3D11DeviceContext* ctx, const std::vector<RenderItem>& item
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     HWND window = nullptr;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT hr = CreateMainWindow(instance, showCommand, window);
     if (FAILED(hr))
         return 1;
@@ -776,9 +777,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool isRunning = true;
     const auto startTime = std::chrono::steady_clock::now();   // 회전 각도 계산용 시작 시각
     float prevTime = 0.0f; // 이전 프레임의 totalTime
-    float avgFrameMs = 0.0f;   // CPU 기준 평균 프레임 시간 (순간 fps보다 안정적)
-    float avgCpuMs = 0.0f;
-    float avgPresentMs = 0.0f;
+    AvgCounter avgFrameMs;   // CPU 기준 평균 프레임 시간 (순간 fps보다 안정적)
+    AvgCounter avgCpuMs;
+    AvgCounter avgPresentMs;
     POINT lastMouse {};
     GetCursorPos(&lastMouse);
     
@@ -930,6 +931,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 ImGui::Checkbox("Culling", &useCulling);
                 ImGui::Checkbox("Instancing", &useInstancing);
             }
+            if (ImGui::CollapsingHeader("Performance"))
+            {
+                if (ImGui::Button("Benchmark View"))
+                {
+                    sceneMode = 1;
+                    camera.position = { 0.0f, 2.0f, -20.0f };
+                    camera.yaw = 0.0f;
+                    camera.pitch = XMConvertToRadians(-10.0f);
+                    avgCpuMs.Reset();
+                    avgFrameMs.Reset();
+                    avgPresentMs.Reset();
+                    
+                    for (auto& avgCounter : gpuProfiler.avg)
+                        avgCounter.Reset();
+                }
+                ImGui::Text("Size %.0f x %.0f", ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y);
+                
+                ImGui::Text("CPU work  %.3f ms", avgCpuMs.result);
+                ImGui::Text("Frame %.3f ms", avgFrameMs.result);
+                ImGui::Text("Present %.3f ms", avgPresentMs.result);
+
+                ImGui::Text("Shadow %.3f", gpuProfiler.avg[0].result);
+                ImGui::Text("Main %.3f", gpuProfiler.avg[1].result);
+                ImGui::Text("Resolve %.3f", gpuProfiler.avg[2].result);
+                ImGui::Text("Bloom %.3f", gpuProfiler.avg[3].result);
+                ImGui::Text("Tone %.3f", gpuProfiler.avg[4].result);
+                ImGui::Text("Fxaa %.3f", gpuProfiler.avg[5].result);
+                
+                ImGui::Text("Total %.3f", gpuProfiler.avg[0].result + gpuProfiler.avg[1].result + gpuProfiler.avg[2].result + gpuProfiler.avg[3].result + gpuProfiler.avg[4].result + gpuProfiler.avg[5].result);
+                
+                ImGui::Text("ImGui %.3f", gpuProfiler.avg[6].result);
+                
+                // 직접: drawCalls, triangles (정수라서 %d)
+                ImGui::Text("DrawCalls %d", drawCalls);
+                ImGui::Text("Triangles %d", triangles);
+            }
 
             ImGui::End();                              // Begin과 반드시 짝
         }
@@ -984,7 +1021,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         // 프로그램 시작 후 흐른 시간(초)
         const float totalTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
         const float dt = totalTime - prevTime;          // 이번 프레임에 흐른 시간(초)
-        avgFrameMs = avgFrameMs * 0.95f + dt * 1000.0f * 0.05f;
+        avgFrameMs.Add(dt * 1000.0f);
         prevTime = totalTime;
         if (!io.WantCaptureMouse && !io.WantCaptureKeyboard)
         {
@@ -1128,27 +1165,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         runner.EndPass(gfx.context.Get(), fxaaPass);
         
         gpuProfiler.Mark(gfx.context.Get(), 6);   // fxaa 끝
-        gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
 
         // UI용 RTV를 OM에 연결
         gfx.context->OMSetRenderTargets(1, gfx.uiRtv.GetAddressOf(), nullptr);
         ImGui::Render();
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         
-        // 지금 어떤 값인지 창 제목에 표시 (보고할 때 편해요)
-        wchar_t title[320];
-        float total = gpuProfiler.avgMs[0] + gpuProfiler.avgMs[1] + gpuProfiler.avgMs[2] + gpuProfiler.avgMs[3] + gpuProfiler.avgMs[4] + gpuProfiler.avgMs[5];
-        swprintf_s(title, L"avg %.2fms cpu %.2f present %.2f | shadow %.2f  main %.2f  resolve %.2f bloom %.2f  tone %.2f  fxaa %.2f  | total %.2f ms | drawCalls %d tri %d",
-            avgFrameMs, avgCpuMs, avgPresentMs, gpuProfiler.avgMs[0], gpuProfiler.avgMs[1], gpuProfiler.avgMs[2], gpuProfiler.avgMs[3], gpuProfiler.avgMs[4], gpuProfiler.avgMs[5], total, drawCalls, triangles);
-        SetWindowTextW(window, title);
+        gpuProfiler.Mark(gfx.context.Get(), 7);
+        gpuProfiler.EndFrame(gfx.context.Get());   // disjoint 닫고 4프레임 전 결과 읽기
         
         auto tPresentStart = std::chrono::steady_clock::now();
         hr = gfx.swapChain->Present(0, 0);
         auto tPresentEnd = std::chrono::steady_clock::now();
         float cpuMs = std::chrono::duration<float, std::milli>(tPresentStart - tCpuStart).count();
         float ms = std::chrono::duration<float, std::milli>(tPresentEnd - tPresentStart).count();
-        avgCpuMs = avgCpuMs * 0.95f + cpuMs * 0.05f;
-        avgPresentMs = avgPresentMs * 0.95f + ms * 0.05f;
+        avgCpuMs.Add(cpuMs);
+        avgPresentMs.Add(ms);
         
         if (FAILED(hr))
         {

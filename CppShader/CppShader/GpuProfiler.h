@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "AvgCounter.h"
 #include "common.h"
 
 class GpuProfiler
@@ -7,7 +8,7 @@ public:
     static const int kFrames = 4;   // 결과를 4프레임 늦게 읽음 (GPU를 기다리지 않으려고)
     static const int kMarks  = 8;   // 한 프레임에 찍을 수 있는 지점 수
 
-    float avgMs[kMarks] = {};       // 구간 i = Mark i → Mark i+1 의 평균 시간(ms)
+    AvgCounter avg[kMarks];
 
     HRESULT Init(ID3D11Device* device);
     void BeginFrame(ID3D11DeviceContext* ctx);
