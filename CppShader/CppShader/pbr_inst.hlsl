@@ -77,7 +77,7 @@ float4 PSMain(VSOutput input) : SV_Target
     float3 N = normalize(lerp(N0, nTS.x * T + nTS.y * B + nTS.z * N0, useNormalMap));
 
     // ── 준비: 방향 벡터, 알베도, F0 (직접광·간접광 공통) ──
-    float3 L = normalize(-float3(-1.0f, -1.0f, 1.5f));       // 빛이 가는 방향 (-1,-1,0)의 반대 = 표면에서 광원 쪽
+    float3 L = normalize(-float3(-1.0f, -1.0f, 1.5f));       // 빛이 가는 방향 (-1,-1,1.5)의 반대 = 표면에서 광원 쪽
     
     float3 V = normalize(cameraPos - input.worldPos);   // 표면 점에서 카메라 쪽
     float3 R = reflect(-L, N);                          // 빛이 표면에 맞고 튕겨 나가는 방향 (들어오는 빛 -L을 N 기준으로 반사)
