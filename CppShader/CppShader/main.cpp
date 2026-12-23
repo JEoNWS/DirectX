@@ -530,7 +530,7 @@ void BuildScene(std::vector<RenderItem>& sphereItems, std::vector<RenderItem>& o
     {
         RenderItem normalMapCube;
         normalMapCube.mesh = &cube;
-        XMMATRIX normalMapCubeWorld = XMMatrixRotationY(XMConvertToRadians(30.0f)) * XMMatrixTranslation(3.3f, -2.4f, -1.5f);
+        XMMATRIX normalMapCubeWorld = XMMatrixRotationY(XMConvertToRadians(30.0f)) * XMMatrixTranslation(-3.3f, -2.4f, -1.5f);
         XMStoreFloat4x4(&normalMapCube.world, normalMapCubeWorld);
         normalMapCube.material = floorMat;
         normalMapCube.radius = 0.87f;
