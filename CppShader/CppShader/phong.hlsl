@@ -43,7 +43,7 @@ float4 PSMain(VSOutput input) : SV_Target
     float3 nTS = raw * 2 - 1.0f;
     float3 N = normalize(nTS.x * T + nTS.y * B + nTS.z * N0);
         
-    float3 L = normalize(-float3(-1.0f, -1.0f, 0.0f));       // 빛이 가는 방향 (-1,-1,0)의 반대 = 표면에서 광원 쪽
+    float3 L = normalize(-float3(-1.0f, -1.0f, 1.5f));       // 빛이 가는 방향 (-1,-1,0)의 반대 = 표면에서 광원 쪽
     float diffuse = max(dot(N, L), 0.0f);
         
     float3 V = normalize(cameraPos - input.worldPos);   // 표면 점에서 카메라 쪽

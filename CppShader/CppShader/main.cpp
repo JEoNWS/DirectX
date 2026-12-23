@@ -21,6 +21,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 
 #pragma comment(lib, "d3d11.lib")
 
+constexpr int kInitWidth  = 1920;
+constexpr int kInitHeight = 1080;
+
 struct CBTransform
 {
     XMFLOAT4X4 wvp;
@@ -123,7 +126,7 @@ struct Camera
     float pitch = 0.0f;
     
     float fovY = XMConvertToRadians(60.0f);
-    float aspect = 1280.0f / 720.0f;
+    float aspect = static_cast<float>(kInitWidth) / kInitHeight;
     float nearZ = 0.1f;
     float farZ = 100.0f;
     
@@ -203,7 +206,7 @@ HRESULT CreateMainWindow(HINSTANCE instance, int showCommand, HWND& window)
     if (!RegisterClassW(&windowClass))
         return HRESULT_FROM_WIN32(GetLastError());
 
-    RECT bounds{0, 0, 1280, 720};
+    RECT bounds{0, 0, kInitWidth, kInitHeight};
     if (!AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForSystem()))
         return HRESULT_FROM_WIN32(GetLastError());
 
@@ -338,8 +341,8 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
         return hr;
 
     DXGI_SWAP_CHAIN_DESC desc{};
-    desc.BufferDesc.Width = 1280;
-    desc.BufferDesc.Height = 720;
+    desc.BufferDesc.Width = kInitWidth;
+    desc.BufferDesc.Height = kInitHeight;
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -360,7 +363,7 @@ HRESULT InitD3D(HWND window, Graphics& gfx)
         return hr;
     }
     
-    hr = CreateBackBufferTargets(gfx, 1280, 720);
+    hr = CreateBackBufferTargets(gfx, kInitWidth, kInitHeight);
     if (FAILED(hr))
         return hr;
     
@@ -430,7 +433,7 @@ void CameraMovement(Camera& camera, POINT& lastMouse, float dt)
 
 XMMATRIX CalcLightTransform()
 {
-    XMVECTOR lightDir = XMVector3Normalize(XMVectorSet(-1.0f, -1.0f, 0.0f, 0)); // 빛이 "진행하는" 방향 (광원→물체)
+    XMVECTOR lightDir = XMVector3Normalize(XMVectorSet(-1.0f, -1.0f,  1.5f, 0)); // 빛이 "진행하는" 방향 (광원→물체)
     XMVECTOR target   = XMVectorSet(0, 0, 0, 1);                 // 장면 중심
     float    dist     = 20.0f;                                   // 중심에서 물러날 거리
     XMVECTOR eye      = target - lightDir * dist;                // 빛이 오는 쪽으로 물러남
@@ -786,7 +789,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool usePbr = true;                                  // 루프 밖: 지금 어느 쪽을 쓰는지 기억
     bool useAlbedoTex = true;
     bool useNormalMap = true;
-    int toneMode = 0;
+    int toneMode = 2;
     int sceneMode = 0;
     bool useCulling = false;
     bool useInstancing = false;
@@ -811,7 +814,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
         
-    hr = hdr.OnResize(gfx, 1280, 720);
+    hr = hdr.OnResize(gfx, kInitWidth, kInitHeight);
     if (FAILED(hr))
         return hr;
     
@@ -822,7 +825,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
         
-    hr = bloom.OnResize(gfx, 1280, 720);
+    hr = bloom.OnResize(gfx, kInitWidth, kInitHeight);
     if (FAILED(hr))
         return hr;
     
@@ -831,7 +834,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
         
-    hr = fxaa.OnResize(gfx, 1280, 720);
+    hr = fxaa.OnResize(gfx, kInitWidth, kInitHeight);
     if (FAILED(hr))
         return hr;
     
@@ -840,7 +843,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
         
-    hr = msaa.OnResize(gfx, 1280, 720);
+    hr = msaa.OnResize(gfx, kInitWidth, kInitHeight);
     if (FAILED(hr))
         return hr;
     
@@ -851,8 +854,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
     PassRunner runner;
 
-    float screenW = 1280.0f;
-    float screenH = 720.0f;
     bool isShowUI = true;
     
     while (isRunning)
@@ -887,8 +888,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 return hr;
             
             camera.aspect = (float)g_newW / g_newH;
-            screenW = (float)g_newW;
-            screenH = (float)g_newH;
             g_resizePending = false;
         }
 

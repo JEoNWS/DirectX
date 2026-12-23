@@ -157,6 +157,12 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
+  <ItemDefinitionGroup>
+    <PostBuildEvent>
+      <Command>xcopy /y /d "$(ProjectDir)*.hlsl" "$(OutDir)"
+        xcopy /y /d "$(ProjectDir)*.png" "$(OutDir)"</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="common.cpp" />
     <ClCompile Include="GpuProfiler.cpp" />

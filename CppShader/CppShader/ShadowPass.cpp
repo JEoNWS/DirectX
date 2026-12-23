@@ -60,7 +60,7 @@ HRESULT ShadowPass::InitShadow(Graphics& gfx)
     sampDesc.BorderColor[1] = 1.0f;
     sampDesc.BorderColor[2] = 1.0f;
     sampDesc.BorderColor[3] = 1.0f;
-    sampDesc.MinLOD = D3D11_FLOAT32_MAX;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
     
     hr = gfx.device->CreateSamplerState(&sampDesc, cmpSampler.GetAddressOf());
     if (FAILED(hr))
