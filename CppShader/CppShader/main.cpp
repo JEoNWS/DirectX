@@ -12,6 +12,7 @@
 #include "GpuProfiler.h"
 #include "stb_image.h"
 #include "RenderPass.h"
+#include "SkyPass.h"
 
 #include "imgui.h"
 #include "imgui_impl_win32.h"
@@ -37,6 +38,14 @@ struct CBMaterial
     float useNormalMap;   // 1이면 노멀맵 사용, 0이면 메시 법선 그대로
 };  // 상수 버퍼는 16바이트 단위
 
+struct RenderItem
+{
+    const Mesh* mesh;
+    XMFLOAT4X4 world;
+    CBMaterial material;
+    float radius = 0.5f;
+};
+
 // 구 하나당 데이터. HLSL의 StructuredBuffer 구조체와 바이트 배치가 같아야 함
 struct InstanceData
 {
@@ -46,9 +55,70 @@ struct InstanceData
     float      pad[2];     // 8 → 합계 80
 };
 
+struct InstanceResources
+{
+    ComPtr<ID3D11Buffer>             instanceBuffer;
+    ComPtr<ID3D11ShaderResourceView> instanceSRV;
+    ComPtr<ID3D11Buffer>             cbInstance;
+    std::vector<InstanceData>        lodLists[3];
+    const Mesh*                      lodMeshes[3] = {};
+
+    HRESULT Init(ID3D11Device* device);
+};
+
+struct CBInstance
+{
+    UINT instanceOffset;
+    UINT pad[3];
+};
+
+HRESULT InstanceResources::Init(ID3D11Device* device)
+{
+    const UINT kMaxInstances = 1600;               // 6키 장면의 최대 구 개수
+    D3D11_BUFFER_DESC instDesc{};
+    instDesc.ByteWidth           = sizeof(InstanceData) * kMaxInstances;
+    instDesc.Usage               = D3D11_USAGE_DYNAMIC;               // 매 프레임 CPU가 덮어씀
+    instDesc.BindFlags           = D3D11_BIND_SHADER_RESOURCE;        // 상수 버퍼가 아니라 SRV로 읽음
+    instDesc.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
+    instDesc.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;  // "구조체 배열 버퍼"라는 표시
+    instDesc.StructureByteStride = sizeof(InstanceData);              // 원소 하나 크기 (80)
+
+    HRESULT hr = device->CreateBuffer(&instDesc, nullptr, instanceBuffer.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC instanceSRVDesc{};
+    instanceSRVDesc.Format = DXGI_FORMAT_UNKNOWN;
+    instanceSRVDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    instanceSRVDesc.Buffer.FirstElement = 0;
+    instanceSRVDesc.Buffer.NumElements = kMaxInstances;
+    
+    hr = device->CreateShaderResourceView(instanceBuffer.Get(), &instanceSRVDesc, instanceSRV.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    for (auto& list : lodLists) list.reserve(kMaxInstances);   // 미리 공간 확보 → 매 프레임 재할당 방지
+    
+    CBInstance cbInst{};
+    
+    D3D11_BUFFER_DESC cbInstanceDesc{};
+    cbInstanceDesc.ByteWidth = sizeof(CBInstance);
+    cbInstanceDesc.Usage = D3D11_USAGE_DYNAMIC;
+    cbInstanceDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbInstanceDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    
+    D3D11_SUBRESOURCE_DATA cbInstanceData{};
+    cbInstanceData.pSysMem = &cbInst;
+    hr = device->CreateBuffer(&cbInstanceDesc, &cbInstanceData, cbInstance.GetAddressOf());
+    if (FAILED(hr))
+        return hr;
+    
+    return S_OK;
+}
+
 struct Camera
 {
-    XMFLOAT3 position = { 1.0f, 0.0f, -3.0f };
+    XMFLOAT3 position = { 0.0f, 0.0f, -8.0f };
     float yaw = 0.0f;
     float pitch = 0.0f;
     
@@ -396,6 +466,188 @@ void ExtractFrustumPlanes(const XMMATRIX& viewProj, XMVECTOR planes[6])
     for (int i = 0; i < 6; ++i)
         planes[i] = XMPlaneNormalize(planes[i]);   // 법선 길이 1 → dot 값이 실제 거리
 }
+bool IsCulled(const RenderItem& item, const XMVECTOR planes[6])
+{
+    XMVECTOR center = XMVectorSet(item.world._41, item.world._42, item.world._43, 1.0f);
+    for (int i = 0; i < 6; ++i)   // 배열 인자는 포인터라 range-for를 못 씀
+    {
+        XMVECTOR dot = XMPlaneDotCoord(planes[i], center);
+        if (XMVectorGetX(dot) < -item.radius)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+void BuildScene(std::vector<RenderItem>& sphereItems, std::vector<RenderItem>& otherItems, int sceneMode,
+                const CBMaterial& mat, const Mesh& sphere, const Mesh& cube)
+{
+    int N = 5;
+    float spacing = 1.2f;
+    if (sceneMode == 1)
+    {
+        N = 40;
+        spacing = 1.25f;
+    }
+    const float mid = (N - 1) * 0.5f;
+    
+    const float sphereTex = (sceneMode == 0) ? 0.0f : mat.useAlbedoTex;
+    const float sphereNormal = (sceneMode == 0) ? 0.0f : mat.useNormalMap;
+    // 기존 구 루프 그대로            
+    for (int row = 0; row < N; ++row)
+        for (int col = 0; col < N; ++col)
+        {
+            CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
+                          sphereTex, sphereNormal };
+            
+            float x = (col - mid) * spacing;
+            float y = (mid - row) * spacing;
+            XMFLOAT3 pos = sceneMode == 1 ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
+            
+            XMMATRIX w = XMMatrixTranslation(pos.x, pos.y, pos.z);
+            RenderItem item;
+            item.mesh = &sphere;
+            XMStoreFloat4x4(&item.world, w);     // ← 바뀐 곳: 카메라 View*Proj 대신 인자
+            item.material = m;
+            sphereItems.push_back(item);
+        }
+
+    // 2) 바닥 (새로 추가)
+    XMMATRIX floorW = XMMatrixScaling(8.0f, 0.2f, 8.0f) * XMMatrixTranslation(0.0f, -3.0f, 0.0f);   // -3.5 → -3.0
+    CBMaterial floorMat{ 0.0f, 0.5f, mat.useAlbedoTex, mat.useNormalMap };   // 비금속, 중간 거칠기
+
+    RenderItem item;
+    item.mesh = &cube;
+    XMStoreFloat4x4(&item.world, floorW);
+    item.material = floorMat;
+    item.radius = 6.0f;
+    otherItems.push_back(item);
+    
+    if (sceneMode == 0)
+    {
+        RenderItem normalMapCube;
+        normalMapCube.mesh = &cube;
+        XMMATRIX normalMapCubeWorld = XMMatrixRotationY(XMConvertToRadians(30.0f)) * XMMatrixTranslation(3.3f, -2.4f, -1.5f);
+        XMStoreFloat4x4(&normalMapCube.world, normalMapCubeWorld);
+        normalMapCube.material = floorMat;
+        normalMapCube.radius = 0.87f;
+        otherItems.push_back(normalMapCube);
+    }
+}
+
+void DrawItems(ID3D11DeviceContext* ctx, const std::vector<RenderItem>& items,
+               ID3D11Buffer* cbTransform, ID3D11Buffer* cbMaterial,
+               const XMMATRIX& viewProj, const XMMATRIX& lightVP, const XMFLOAT3& cameraPos,
+               bool isCullingOn, int& drawCalls, int& triangles)
+{
+    XMVECTOR planes[6];
+    ExtractFrustumPlanes(viewProj, planes);
+    UINT stride = sizeof(Vertex), offset = 0;
+    
+    for (const auto& item : items)
+    {
+        if (isCullingOn)
+        {
+            if (IsCulled(item, planes))
+                continue;
+        }
+        
+        ctx->IASetVertexBuffers(0, 1, item.mesh->vb.GetAddressOf(), &stride, &offset);
+        ctx->IASetIndexBuffer(item.mesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        
+        CBTransform t;
+        XMMATRIX w = XMLoadFloat4x4(&item.world);
+        XMStoreFloat4x4(&t.wvp, w * viewProj);
+        XMStoreFloat4x4(&t.world, w);
+        t.cameraPos = cameraPos;
+        XMStoreFloat4x4(&t.lightViewProj, lightVP);
+        UpdateCB(ctx, cbTransform, t);
+        UpdateCB(ctx, cbMaterial, item.material);
+        ctx->DrawIndexed(item.mesh->indexCount, 0, 0);
+        ++drawCalls;
+        triangles += item.mesh->indexCount / 3;
+    }
+}
+
+void DrawInstanced(ID3D11DeviceContext* ctx, const std::vector<RenderItem>& items,
+                   InstanceResources& inst, const ShaderSet& instSet, bool isShadow,
+                   ID3D11Buffer* cbTransform, ID3D11Buffer* cbMaterial,
+                   const XMMATRIX& viewProj, const XMMATRIX& lightVP, const XMFLOAT3& cameraPos,
+                   bool isCullingOn, bool useLod, int& drawCalls, int& triangles)
+{
+    if (items.empty())
+        return;
+    
+    XMVECTOR planes[6];
+    ExtractFrustumPlanes(viewProj, planes);
+    UINT stride = sizeof(Vertex), offset = 0;
+    
+    for (auto& list : inst.lodLists)
+        list.clear();
+    
+    for (const auto& item : items)
+    {
+        if (isCullingOn && IsCulled(item, planes)) continue;
+
+        InstanceData d{};
+        d.world     = item.world;
+        d.metallic  = item.material.metallic;
+        d.roughness = item.material.roughness;
+
+        float dx = cameraPos.x - item.world._41;
+        float dy = cameraPos.y - item.world._42;
+        float dz = cameraPos.z - item.world._43;
+        float dist = dx * dx + dy * dy + dz * dz;       // 거리의 제곱
+        int lod = (!useLod || dist < 8 * 8) ? 0 : (dist < 16 * 16) ? 1 : 2;
+        inst.lodLists[lod].push_back(d);
+    }
+    
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(inst.instanceBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        return;
+    InstanceData* dst = static_cast<InstanceData*>(mapped.pData);
+
+    UINT offsets[3];        // LOD i가 버퍼에서 시작하는 칸 번호
+    UINT total = 0;         // 지금까지 복사한 개수
+    for (int i = 0; i < 3; ++i)
+    {
+        offsets[i] = total;
+        memcpy(dst + total, inst.lodLists[i].data(), inst.lodLists[i].size() * sizeof(InstanceData));   // 쓰기만 함
+        total += (UINT)inst.lodLists[i].size();
+    }
+    ctx->Unmap(inst.instanceBuffer.Get(), 0);
+    ctx->VSSetConstantBuffers(5, 1, inst.cbInstance.GetAddressOf());
+    
+    ctx->VSSetShader(instSet.vs.Get(), nullptr, 0);
+    ctx->PSSetShader(isShadow ? nullptr : instSet.ps.Get(), nullptr, 0);
+    ctx->VSSetShaderResources(9, 1, inst.instanceSRV.GetAddressOf());    // VS t9 = 인스턴스 버퍼
+    UpdateCB(ctx, cbMaterial, items[0].material);   // b1 = 구들의 공통 텍스처 플래그 (metallic/roughness는 인스턴스 버퍼에서 읽음)
+    
+    for (int i = 0; i < 3; ++i)
+    {
+        UINT count = (UINT)inst.lodLists[i].size();
+        if (count == 0) continue;
+        
+        ctx->IASetVertexBuffers(0, 1, inst.lodMeshes[i]->vb.GetAddressOf(), &stride, &offset);
+        ctx->IASetIndexBuffer(inst.lodMeshes[i]->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        
+        CBTransform t{};
+        // 상수 버퍼: 인스턴싱 경로에서는 wvp 칸에 viewProj만 넣음 (world는 셰이더가 버퍼에서 읽어 곱함)
+        XMStoreFloat4x4(&t.wvp, viewProj);
+        t.cameraPos = cameraPos;
+        XMStoreFloat4x4(&t.lightViewProj, lightVP);
+        UpdateCB(ctx, cbTransform, t);
+        
+        CBInstance cbInst{};                                                                                                                             
+        cbInst.instanceOffset = offsets[i];                                                                                                              
+        UpdateCB(ctx, inst.cbInstance.Get(), cbInst); 
+        
+        ctx->DrawIndexedInstanced(inst.lodMeshes[i]->indexCount, count, 0, 0, 0);
+        
+        ++drawCalls;
+        triangles += inst.lodMeshes[i]->indexCount / 3 * count;
+    }
+}
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
@@ -447,8 +699,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     hr = CreateMesh(gfx.device, sphereLod2Vert, sphereLod2Idx, sphereLod2);
     if (FAILED(hr)) return 1;    
     
-    const Mesh* lodMeshes[3] = { &sphere, &sphereLod1, &sphereLod2 };
-    
     Mesh cube;
     std::vector<Vertex> cubeVert;
     std::vector<uint16_t> cubeIdx;
@@ -458,6 +708,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 
     ForwardPass forward;
     hr = forward.InitForward(gfx);
+    if (FAILED(hr)) return 1;
+    
+    SkyPass skyPass;
+    hr = skyPass.InitSky(gfx);
     if (FAILED(hr)) return 1;
     
     ShaderSet pbrInst;
@@ -504,54 +758,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (FAILED(hr))
         return hr;
     
-    const UINT kMaxInstances = 1600;               // 6키 장면의 최대 구 개수
-    ComPtr<ID3D11Buffer> instanceBuffer;           // 인스턴스 데이터 배열을 담는 GPU 버퍼
-
-    D3D11_BUFFER_DESC instDesc{};
-    instDesc.ByteWidth           = sizeof(InstanceData) * kMaxInstances;
-    instDesc.Usage               = D3D11_USAGE_DYNAMIC;               // 매 프레임 CPU가 덮어씀
-    instDesc.BindFlags           = D3D11_BIND_SHADER_RESOURCE;        // 상수 버퍼가 아니라 SRV로 읽음
-    instDesc.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
-    instDesc.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;  // "구조체 배열 버퍼"라는 표시
-    instDesc.StructureByteStride = sizeof(InstanceData);              // 원소 하나 크기 (80)
-
-    hr = gfx.device->CreateBuffer(&instDesc, nullptr, instanceBuffer.GetAddressOf());
+    InstanceResources inst;
+    hr = inst.Init(gfx.device.Get());
     if (FAILED(hr))
         return hr;
-
-    ComPtr<ID3D11ShaderResourceView> instanceSRV;
-    D3D11_SHADER_RESOURCE_VIEW_DESC instanceSRVDesc{};
-    instanceSRVDesc.Format = DXGI_FORMAT_UNKNOWN;
-    instanceSRVDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-    instanceSRVDesc.Buffer.FirstElement = 0;
-    instanceSRVDesc.Buffer.NumElements = kMaxInstances;
-    
-    hr = gfx.device->CreateShaderResourceView(instanceBuffer.Get(), &instanceSRVDesc, instanceSRV.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
-    
-    std::vector<InstanceData> lodLists[3];          // LOD별 인스턴스 목록 (CPU 메모리)
-    for (auto& list : lodLists) list.reserve(kMaxInstances);   // 미리 공간 확보 → 매 프레임 재할당 방지
-    
-    struct CBInstance
-    {
-        UINT instanceOffset;
-        UINT pad[3];
-    };
-    CBInstance cbInst{};
-    ComPtr<ID3D11Buffer> cbInstance;
-    
-    D3D11_BUFFER_DESC cbInstanceDesc{};
-    cbInstanceDesc.ByteWidth = sizeof(CBInstance);
-    cbInstanceDesc.Usage = D3D11_USAGE_DYNAMIC;
-    cbInstanceDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    cbInstanceDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    
-    D3D11_SUBRESOURCE_DATA cbInstanceData{};
-    cbInstanceData.pSysMem = &cbInst;
-    hr = gfx.device->CreateBuffer(&cbInstanceDesc, &cbInstanceData, cbInstance.GetAddressOf());
-    if (FAILED(hr))
-        return hr;
+    inst.lodMeshes[0] = &sphere;
+    inst.lodMeshes[1] = &sphereLod1;
+    inst.lodMeshes[2] = &sphereLod2;
     
     gfx.context->VSSetConstantBuffers(0, 1, cbTransform.GetAddressOf()); // 슬롯 b0
     gfx.context->PSSetConstantBuffers(0, 1, cbTransform.GetAddressOf());  // PS도 b0(cameraPos)를 읽어요
@@ -569,7 +782,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     POINT lastMouse {};
     GetCursorPos(&lastMouse);
     
-    bool usePbr = false;                                  // 루프 밖: 지금 어느 쪽을 쓰는지 기억
+    bool usePbr = true;                                  // 루프 밖: 지금 어느 쪽을 쓰는지 기억
     bool useAlbedoTex = true;
     bool useNormalMap = true;
     int toneMode = 0;
@@ -580,9 +793,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     bool useFxaa = true;
     bool useMsaa = true;
     
+    std::vector<RenderItem> sphereItems;   // 인스턴싱 대상 (구)
+    std::vector<RenderItem> otherItems;    // 나머지 (바닥)
     int drawCalls = 0;
     int triangles = 0;
-    const Mesh* curMesh = &cube;                          // 복사 대신 가리키기만 함
     
     ShadowPass shadowMap;
     hr = shadowMap.InitShadow(gfx);
@@ -590,186 +804,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return hr;
     
     const XMMATRIX lightVP = CalcLightTransform();   // 광원 View*Proj
-    
-    // drawScene — "무엇을 그릴지"만 담은 람다. 패스 상태(RTV/DSV/뷰포트/셰이더)는 바깥에서 정함
-    auto drawScene = [&](const XMMATRIX& viewProj, const bool& isCullingOn, const bool& useInstancing, const ShaderSet& normalSet, const ShaderSet& instSet, bool isShadow)
-    {
-        XMVECTOR plane[6];
-        ExtractFrustumPlanes(viewProj, plane);
-        UINT stride = sizeof(Vertex), offset = 0;
-
-        int N = 5;
-        float spacing = 1.2f;
-        if (sceneMode == 3)
-        {
-            N = 40;
-            spacing = 1.25f;
-        }
-        const float mid = (N - 1) * 0.5f;
-        
-        // 구 격자 (기존 코드에서 카메라 행렬 자리만 viewProj로)
-        gfx.context->IASetVertexBuffers(0, 1, sphere.vb.GetAddressOf(), &stride, &offset);
-        gfx.context->IASetIndexBuffer(sphere.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-        
-        if (useInstancing)
-        {
-            for (auto& list : lodLists) list.clear();
-            for (int row = 0; row < N; ++row)
-                for (int col = 0; col < N; ++col)
-                {
-                    // (기존과 같음) pos 계산 → 컬링 검사 → 탈락이면 continue
-                    CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
-                                  mat.useAlbedoTex, mat.useNormalMap };
-
-                    float x = (col - mid) * spacing;
-                    float y = (mid - row) * spacing;
-                    XMFLOAT3 pos = sceneMode == 3 ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
-
-                    if (isCullingOn)
-                    {
-                        bool isCulled = false;
-                        float radius = 0.5f;
-                        XMVECTOR center = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
-                        for (auto xmvector : plane)
-                        {
-                            XMVECTOR dot = XMPlaneDotCoord(xmvector, center);
-                            if (XMVectorGetX(dot) < -radius)
-                            {
-                                isCulled = true;
-                                break;   
-                            }
-                        }
-                        if (isCulled)
-                            continue;
-                    }
-                    
-                    // inst[count]에 world·metallic·roughness 쓰고 count 증가
-                    InstanceData d{};
-                    d.metallic  = m.metallic;
-                    d.roughness = m.roughness;
-                    XMMATRIX w = XMMatrixTranslation(pos.x, pos.y, pos.z);
-                    XMStoreFloat4x4(&d.world, w);
-                    float dx = camera.position.x - pos.x, dy = camera.position.y - pos.y, dz = camera.position.z - pos.z;
-                    float dist = dx * dx + dy * dy + dz * dz;
-                    if (!useLod || dist < 8 * 8)        // LOD 끄면 무조건 LOD0
-                        lodLists[0].push_back(d);
-                    else if (dist < 16 * 16)
-                        lodLists[1].push_back(d);
-                    else
-                        lodLists[2].push_back(d);
-                }
-
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(gfx.context->Map(instanceBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
-                return;
-            InstanceData* dst = static_cast<InstanceData*>(mapped.pData);
-
-            UINT offsets[3];        // LOD i가 버퍼에서 시작하는 칸 번호
-            UINT total = 0;         // 지금까지 복사한 개수
-            for (int i = 0; i < 3; ++i)
-            {
-                offsets[i] = total;
-                memcpy(dst + total, lodLists[i].data(), lodLists[i].size() * sizeof(InstanceData));   // 쓰기만 함
-                total += (UINT)lodLists[i].size();
-            }
-            gfx.context->Unmap(instanceBuffer.Get(), 0);
-            gfx.context->VSSetConstantBuffers(5, 1, cbInstance.GetAddressOf());
-            
-            gfx.context->VSSetShader(instSet.vs.Get(), nullptr, 0);
-            gfx.context->PSSetShader(isShadow ? nullptr : instSet.ps.Get(), nullptr, 0);
-            gfx.context->VSSetShaderResources(9, 1, instanceSRV.GetAddressOf());    // VS t9 = 인스턴스 버퍼
-            
-            for (int i = 0; i < 3; ++i)
-            {
-                UINT count = (UINT)lodLists[i].size();
-                if (count == 0) continue;
-                
-                gfx.context->IASetVertexBuffers(0, 1, lodMeshes[i]->vb.GetAddressOf(), &stride, &offset);
-                gfx.context->IASetIndexBuffer(lodMeshes[i]->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-                
-                CBTransform t{};
-                // 상수 버퍼: 인스턴싱 경로에서는 wvp 칸에 viewProj만 넣음 (world는 셰이더가 버퍼에서 읽어 곱함)
-                XMStoreFloat4x4(&t.wvp, viewProj);
-                t.cameraPos = camera.position;
-                XMStoreFloat4x4(&t.lightViewProj, lightVP);
-                UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
-                
-                cbInst.instanceOffset = offsets[i];                       // LOD i의 시작 칸
-                UpdateCB(gfx.context.Get(), cbInstance.Get(), cbInst);
-                
-                gfx.context->DrawIndexedInstanced(lodMeshes[i]->indexCount, count, 0, 0, 0);
-                
-                ++drawCalls;
-                triangles += lodMeshes[i]->indexCount / 3 * count;
-            }
-            
-            // 되돌리기: 아래 바닥은 기존 셰이더로 그려야 함
-            gfx.context->VSSetShader(normalSet.vs.Get(), nullptr, 0);
-            gfx.context->PSSetShader(isShadow ? nullptr : normalSet.ps.Get(), nullptr, 0);
-        }
-        else
-        {
-            // 기존 구 루프 그대로            
-            for (int row = 0; row < N; ++row)
-                for (int col = 0; col < N; ++col)
-                {
-                    CBMaterial m{ col / (float)(N - 1), 0.1f + 0.9f * row / (N - 1),
-                                  mat.useAlbedoTex, mat.useNormalMap };
-
-                    float x = (col - mid) * spacing;
-                    float y = (mid - row) * spacing;
-                    XMFLOAT3 pos = sceneMode == 3 ? XMFLOAT3(x, -2.0f, y) : XMFLOAT3(x, y, 0.0f);
-
-                    if (isCullingOn)
-                    {
-                        bool isCulled = false;
-                        float radius = 0.5f;
-                        XMVECTOR center = XMVectorSet(pos.x, pos.y, pos.z, 1.0f);
-                        for (auto xmvector : plane)
-                        {
-                            XMVECTOR dot = XMPlaneDotCoord(xmvector, center);
-                            if (XMVectorGetX(dot) < -radius)
-                            {
-                                isCulled = true;
-                                break;   
-                            }
-                        }
-                        if (isCulled)
-                            continue;
-                    }
-                    
-                    XMMATRIX w = XMMatrixTranslation(pos.x, pos.y, pos.z);
-                    
-                    CBTransform t;
-                    XMStoreFloat4x4(&t.wvp, w * viewProj);     // ← 바뀐 곳: 카메라 View*Proj 대신 인자
-                    XMStoreFloat4x4(&t.world, w);
-                    t.cameraPos = camera.position;
-                    XMStoreFloat4x4(&t.lightViewProj, lightVP);
-                    UpdateCB(gfx.context.Get(), cbTransform.Get(), t);
-                    UpdateCB(gfx.context.Get(), cbMaterial.Get(), m);
-                    gfx.context->DrawIndexed(sphere.indexCount, 0, 0);
-                    ++drawCalls;
-                    triangles += sphere.indexCount / 3;
-                }
-        }
-
-        // 2) 바닥 (새로 추가)
-        gfx.context->IASetVertexBuffers(0, 1, cube.vb.GetAddressOf(), &stride, &offset);
-        gfx.context->IASetIndexBuffer(cube.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-        XMMATRIX floorW = XMMatrixScaling(8.0f, 0.2f, 8.0f) * XMMatrixTranslation(0.0f, -3.0f, 0.0f);   // -3.5 → -3.0
-        CBMaterial floorMat{ 0.0f, 0.5f, mat.useAlbedoTex, mat.useNormalMap };   // 비금속, 중간 거칠기
-
-        CBTransform ft;
-        XMStoreFloat4x4(&ft.wvp, floorW * viewProj);
-        XMStoreFloat4x4(&ft.world, floorW);
-        ft.cameraPos = camera.position;
-        XMStoreFloat4x4(&ft.lightViewProj, lightVP);
-        UpdateCB(gfx.context.Get(), cbTransform.Get(), ft);
-        UpdateCB(gfx.context.Get(), cbMaterial.Get(), floorMat);
-        gfx.context->DrawIndexed(cube.indexCount, 0, 0);
-        ++drawCalls;
-        triangles += cube.indexCount / 3;
-    };
     
     HdrPass hdr;
     hr = hdr.InitHdr(gfx);
@@ -886,16 +920,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                 ImGui::RadioButton("Reinhard", &toneMode, 1); ImGui::SameLine();
                 ImGui::RadioButton("ACES",     &toneMode, 2);
                 ImGui::Checkbox("Lod", &useLod);
-                ImGui::RadioButton("Cube", &sceneMode, 0); ImGui::SameLine();
-                ImGui::RadioButton("Sphere", &sceneMode, 1); ImGui::SameLine();
-                ImGui::RadioButton("Grid", &sceneMode, 2); ImGui::SameLine();
-                ImGui::RadioButton("Stress", &sceneMode, 3);
-                
-                if (usePbr)
-                {
-                    ImGui::SliderFloat("Metalic", &mat.metallic, 0.0f, 1.0f);
-                    ImGui::SliderFloat("Roughness", &mat.roughness, 0.0f, 1.0f);
-                }
+                ImGui::RadioButton("Showcase", &sceneMode, 0); ImGui::SameLine();
+                ImGui::RadioButton("Benchmark", &sceneMode, 1);
             }
             if (ImGui::CollapsingHeader("Post"))      // 접었다 펴는 구역
             {
@@ -912,8 +938,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         
         drawCalls = 0;
         triangles = 0;
+        // BuildScene이 mat을 읽으므로 그 전에 갱신
+        mat.metallic = max(0, min(1, mat.metallic)); // 0~1로 제한 (카메라 pitch 제한 코드와 같은 방식)
+        mat.roughness = max(0, min(1, mat.roughness));
+        mat.useAlbedoTex = useAlbedoTex;  
+        mat.useNormalMap = useNormalMap;
         
         auto tCpuStart = std::chrono::high_resolution_clock::now();
+        sphereItems.clear();
+        otherItems.clear();
+        BuildScene(sphereItems, otherItems, sceneMode, mat, sphere, cube);
+        
         gpuProfiler.BeginFrame(gfx.context.Get());
         gpuProfiler.Mark(gfx.context.Get(), 0);
         
@@ -930,12 +965,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->RSSetState(shadowMap.shadowRS.Get());
         gfx.context->PSSetShader(nullptr, nullptr, 0);
         
-        drawScene(lightVP, useCulling, useInstancing, shadowMap.shadowShaders, shadowInst, true);
+        // 바닥 먼저: DrawInstanced가 셰이더를 바꾸므로 일반 셰이더로 그릴 것을 앞에 둠
+        DrawItems(gfx.context.Get(), otherItems, cbTransform.Get(), cbMaterial.Get(),
+                  lightVP, lightVP, camera.position, useCulling, drawCalls, triangles);
+        if (useInstancing)
+            DrawInstanced(gfx.context.Get(), sphereItems, inst, shadowInst, true,
+                          cbTransform.Get(), cbMaterial.Get(), lightVP, lightVP, camera.position,
+                          useCulling, useLod, drawCalls, triangles);
+        else
+            DrawItems(gfx.context.Get(), sphereItems, cbTransform.Get(), cbMaterial.Get(),
+                      lightVP, lightVP, camera.position, useCulling, drawCalls, triangles);
         
         runner.EndPass(gfx.context.Get(), shadow);
         gpuProfiler.Mark(gfx.context.Get(), 1);   // 그림자 패스 끝
 
-        const float background[] = {0.0f, 0.0f, 0.05f, 1.0f};
+        const float background[] = {1.0f, 1.0f, 1.0f, 1.0f};
 
         // 프로그램 시작 후 흐른 시간(초)
         const float totalTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - startTime).count();
@@ -946,21 +990,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         {
             CameraMovement(camera, lastMouse, dt);
         }
-        XMMATRIX world = XMMatrixRotationY(totalTime);
-        CBTransform cb;
-        XMStoreFloat4x4(&cb.wvp, world * camera.View() * camera.Projection());   // row-vector 방식이라 World → View → Projection 순서로 곱함
-        XMStoreFloat4x4(&cb.world, world);
-        cb.cameraPos = camera.position;   // camera는 루프에서 이미 쓰는 Camera 객체
-        UpdateCB<CBTransform>(gfx.context.Get(), cbTransform.Get(), cb);
-        
         cbPost.mode = static_cast<float>(toneMode);
         UpdateCB(gfx.context.Get(), hdr.cbPost.Get(), cbPost);
-        
-        mat.metallic = max(0, min(1, mat.metallic)); // 0~1로 제한 (카메라 pitch 제한 코드와 같은 방식)
-        mat.roughness = max(0, min(1, mat.roughness));
-        mat.useAlbedoTex = useAlbedoTex;  
-        mat.useNormalMap = useNormalMap;
-        UpdateCB<CBMaterial>(gfx.context.Get(), cbMaterial.Get(), mat);
         
         // 메인 패스
         PassDesc mainPass;
@@ -983,19 +1014,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
         
         UINT stride = sizeof(Vertex), offset = 0;                 // 루프 안에서 새로 선언 (SetUpTriangle의 것과 별개 변수)
-        if (sceneMode >= 2)
-        {
-            drawScene(camera.View() * camera.Projection(), useCulling, useInstancing, cur, pbrInst, false);
-        }
+        DrawItems(gfx.context.Get(), otherItems, cbTransform.Get(), cbMaterial.Get(),
+                  camera.View() * camera.Projection(), lightVP, camera.position, useCulling, drawCalls, triangles);
+        if (useInstancing)
+            DrawInstanced(gfx.context.Get(), sphereItems, inst, pbrInst, false,
+                          cbTransform.Get(), cbMaterial.Get(), camera.View() * camera.Projection(), lightVP, camera.position,
+                          useCulling, useLod, drawCalls, triangles);
         else
-        {
-            curMesh = sceneMode == 1 ? &sphere : &cube;
-            gfx.context->IASetVertexBuffers(0, 1, curMesh->vb.GetAddressOf(), &stride, &offset);
-            gfx.context->IASetIndexBuffer(curMesh->ib.Get(), DXGI_FORMAT_R16_UINT, 0);
-            gfx.context->DrawIndexed(curMesh->indexCount, 0, 0);
-            ++drawCalls;
-            triangles += curMesh->indexCount / 3;
-        }
+            DrawItems(gfx.context.Get(), sphereItems, cbTransform.Get(), cbMaterial.Get(),
+                      camera.View() * camera.Projection(), lightVP, camera.position, useCulling, drawCalls, triangles);
+        
+        gfx.context->VSSetShader(skyPass.sky.vs.Get(), nullptr, 0);
+        gfx.context->PSSetShader(skyPass.sky.ps.Get(), nullptr, 0);
+        gfx.context->RSSetState(skyPass.skyRS.Get());
+        gfx.context->OMSetDepthStencilState(skyPass.skyDSS.Get(), 0);
+        gfx.context->IASetVertexBuffers(0, 1, cube.vb.GetAddressOf(), &stride, &offset);
+        gfx.context->IASetIndexBuffer(cube.ib.Get(), DXGI_FORMAT_R16_UINT, 0);
+        CBTransform cbSky;
+        XMMATRIX camRS = camera.View();
+        camRS.r[3] = XMVectorSet(0, 0, 0, 1);
+        XMStoreFloat4x4(&cbSky.wvp, camRS * camera.Projection());
+        UpdateCB(gfx.context.Get(), cbTransform.Get(), cbSky);
+        gfx.context->DrawIndexed(cube.indexCount, 0, 0);
+        
+        // RS, DSS 되돌리기
+        gfx.context->RSSetState(forward.rasterizerState.Get());
+        gfx.context->OMSetDepthStencilState(gfx.depthStencilState.Get(), 0);
+        
         runner.EndPass(gfx.context.Get(), mainPass);
         
         gpuProfiler.Mark(gfx.context.Get(), 2);
