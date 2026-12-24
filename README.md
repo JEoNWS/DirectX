@@ -8,6 +8,8 @@ Phong, PBR 셰이딩, 후처리, 최적화 까지 구현.
 
 ![쇼케이스](docs/showcase.png)
 
+[기술 문서](docs/TECHNICAL.md)
+
 ## 기능
 - **렌더링**: Phong, PBR, 노멀 맵, 그림자, 스카이박스, 환경맵 반사(IBL), MSAA
 - **후처리**: 블룸, 톤매핑(Reinhard / ACES), FXAA
